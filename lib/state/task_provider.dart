@@ -507,6 +507,11 @@ class TaskProvider extends ChangeNotifier {
     _dailyMit.removeWhere((k, _) => k != keepKey);
   }
 
+  /// N2-P3-5（v3.2.2 审计）：测试钩子——让「仅此一次改期」的副本写盘固定失败，
+  /// 用于钉死失败回滚必须同时恢复完成态。生产路径恒 false。
+  @visibleForTesting
+  bool forceRescheduleCopyFailForTest = false;
+
   /// N-P3-10（v3.2.1 审计）：最近一次「恢复删除把某条挤出今日三件」的提示。
   String? _lastMitEvictionNote;
 
@@ -523,6 +528,12 @@ class TaskProvider extends ChangeNotifier {
   /// 读取层 [todayMit] 过滤后取前 3 个，D 会被**静默**挤出去——用户刚选的任务
   /// 消失且没有任何提示。这里先在原始列表上显式挤掉「最后一个有效 id」（即最近
   /// 补选的那一条），把结果记成提示交给 UI，再落盘；读取层不再需要靠截断兜底。
+  ///
+  /// N2-P3-1（v3.2.2 审计）：旧实现一次只挤一条。批量删除 3 条再补选 3 条时，
+  /// 有效 id 从 3 变 6，只挤掉 1 条后仍有 6 > 3，剩下 2 条被读取层 `take(3)`
+  /// 静默截断（探针 A：D/E 消失且无提示）。现一次性保留前 [kDailyMitMax] 个
+  /// 有效 id，把**全部**被挤出的标题合并进同一条提示。悬空 id 不占名额，照旧
+  /// 留在原始列表前部等待后续恢复。
   void _settleMitAfterRestore(Iterable<String> restoredIds) {
     final key = _ymd(DateTime.now());
     final raw = _dailyMit[key];
@@ -530,10 +541,15 @@ class TaskProvider extends ChangeNotifier {
     if (!restoredIds.any(raw.contains)) return; // 恢复的任务本就不在今日三件里
     final valid = raw.where((id) => _tasks.any((t) => t.id == id)).toList();
     if (valid.length <= kDailyMitMax) return;
-    final evicted = valid.last;
-    _dailyMit[key] = raw.where((id) => id != evicted).toList();
-    final title = _tasks.firstWhere((t) => t.id == evicted).title;
-    _lastMitEvictionNote = '「$title」已移出今日三件（恢复的任务占用了名额）';
+    final kept = valid.take(kDailyMitMax).toSet();
+    final evicted = valid.skip(kDailyMitMax).toList();
+    _dailyMit[key] = raw
+        .where((id) => !_tasks.any((t) => t.id == id) || kept.contains(id))
+        .toList();
+    final titles = evicted
+        .map((id) => _tasks.firstWhere((t) => t.id == id).title)
+        .join('」「');
+    _lastMitEvictionNote = '「$titles」已移出今日三件（恢复的任务占用了名额）';
     unawaited(_persistDailyMit());
   }
 
@@ -4336,6 +4352,37 @@ class TaskProvider extends ChangeNotifier {
     );
   }
 
+  /// N2-P3-5（v3.2.2 审计）：回滚 `skipOccurrence` 顺带清掉的完成态。
+  ///
+  /// [unskipOccurrence] 只撤 skipDates，不是 [skipOccurrence] 的严格逆操作：
+  /// 后者还经 [_clearDoneFor] 删掉 doneDates / 复位 status / 清空 completedAt。
+  /// 「移到下一天」副本写盘失败时只 unskip 会让今天的完成记录永久丢失，而
+  /// 文案还承诺「世界回到操作前」。这里按跳过前的快照原样恢复三处完成字段，
+  /// 并对重复任务重排提醒（今天完成的任务不再响当天重复提醒）。
+  void _restoreOccurrenceCompletion(
+    String taskId,
+    DateTime day, {
+    required TaskStatus status,
+    required DateTime? completedAt,
+    required List<String> doneDates,
+  }) {
+    final i = _tasks.indexWhere((t) => t.id == taskId);
+    if (i == -1) return;
+    final restored = _tasks[i].copyWith(
+      status: status,
+      completedAt: completedAt,
+      doneDates: doneDates,
+    );
+    _tasks[i] = restored;
+    final now = DateTime.now();
+    final isToday =
+        day.year == now.year && day.month == now.month && day.day == now.day;
+    if (restored.isRepeating) {
+      _rescheduleRepeatOnCompletion(restored, cancelCurrent: isToday);
+    }
+    notifyListeners();
+  }
+
   /// F1：把任务在某个循环日标记为完成（occurrence 级）。
   ///
   /// 此前「未来循环日预览 → 标记完成」走的是 `updateTask(copyWith(status: done))`，
@@ -4693,6 +4740,14 @@ class TaskProvider extends ChangeNotifier {
     // N-P3-9（v3.2.1 审计）：先记住「这一天此前是否已被跳过」——下面副本落盘
     // 失败时要回滚本次跳过，但用户早前手动跳过的这一天不该被顺手取消。
     final wasSkipped = src.skipDates.contains(Task.ymdKey(origDay0));
+    // N2-P3-5（v3.2.2 审计）：skipOccurrence 还会清掉当天的完成态（_clearDoneFor），
+    // 而 unskipOccurrence 只撤 skipDates。副本写盘失败时若不同时恢复完成态，
+    // 「已勾完的今天」会永久变回未完成。这里先留快照，失败分支一并还原。
+    final doneKey = Task.ymdKey(origDay0);
+    final restoredStatus = src.status;
+    final restoredCompletedAt = src.completedAt;
+    final restoredDoneDates = src.doneDates.toList();
+    final doneWasCleared = src.doneDates.contains(doneKey);
     await skipOccurrence(taskId, day: origDay0);
     if (coveredByLoop) {
       // P3-2（v3.0.8 审计）：coveredByLoop 必须如实带出（此前误回 none 常量、
@@ -4716,7 +4771,15 @@ class TaskProvider extends ChangeNotifier {
     // 提醒时刻（repeatMinute）不晚于开始时刻，用原区间时长把截止对齐到区间末端。
     final srcStart = src.startDate;
     final srcDue = src.dueDate;
-    final srcDueDay = srcDue == null ? origDay0 : dateOnlyOf(srcDue);
+    // N2-P3-2（v3.2.2 审计）：无截止日的重复任务（弹层允许只填开始时间）不能
+    // 把 origDay0 当锚——startDate 是**创建时**写入的，与 occurrence 日无关，
+    // 旧算出的偏移让「8 天前 14:00 开始、07:00 重复」的任务改到明天后得到
+    // 「11/22 14:00 → 11/30 07:00」的 8 天巨型区间（探针 B）。与有截止日
+    // 时的「按原区间日差整体平移」不同，这里没有区间可保，开始时刻直接落在
+    // 目标日同一时分，区间最多由下面的兜底 span 决定。
+    final srcDueDay = srcDue != null
+        ? dateOnlyOf(srcDue)
+        : (srcStart != null ? dateOnlyOf(srcStart) : target);
     DateTime? newStart;
     if (srcStart != null) {
       final startOffset = calendarDaysBetween(srcDueDay, dateOnlyOf(srcStart));
@@ -4775,7 +4838,7 @@ class TaskProvider extends ChangeNotifier {
       // 时间段任务的开始时间按「原截止日 → 目标日」的日差整体平移（见上方 N-P2-2）。
       startDate: newStart,
     );
-    final created = await addTask(copy);
+    final created = forceRescheduleCopyFailForTest ? null : await addTask(copy);
     // P3-2（v3.0.8 审计）：副本落盘失败（addTask 已回滚内存返回 null）单独成义。
     if (created == null) {
       // N-P3-9（v3.2.1 审计）：失败必须**回滚本次跳过**。旧实现只把 copyFailed
@@ -4783,6 +4846,17 @@ class TaskProvider extends ChangeNotifier {
       // 去未来 30 天预览里找到「已跳过」并手动取消——原 occurrence 静默消失。
       // 回滚后世界回到操作前，重试不会叠加跳过；撤销横幅仍在时的 unskip 幂等。
       if (!wasSkipped) await unskipOccurrence(taskId, day: origDay0);
+      if (doneWasCleared) {
+        _restoreOccurrenceCompletion(
+          taskId,
+          origDay0,
+          status: restoredStatus,
+          completedAt: restoredCompletedAt,
+          doneDates: restoredDoneDates,
+        );
+        // skip / unskip 各自已落盘，完成态恢复必须再落一次盘才算真正回滚。
+        await _persist();
+      }
       return (copy: null, coveredByLoop: false, copyFailed: true, noop: false, missing: false, attachmentsDropped: false);
     }
     var attachmentsDropped = false;
@@ -5322,6 +5396,15 @@ class TaskProvider extends ChangeNotifier {
   /// P0-1：批量编辑。对 [ids] 命中的任务逐一应用 [transform] 后落库。
   /// 复用 [updateTask] 而非直接改内存，确保提醒重排 / 拼音重算 / 持久化等既有
   /// 逻辑一致生效（避免走捷径导致「改了期但提醒没重挂」这类经典回归）。
+  /// 批量 transform 是否真的改了这条任务（N2-P2-1 / N2-P3-7，v3.2.2 审计）。
+  ///
+  /// `copyWith` 即使无字段变化也会造新实例，故按序列化结果比较。批量编辑弹层的
+  /// 确认计数（预演）与 [batchUpdateAs] 的实际计数必须共用本判据，否则会出现
+  /// 「将更新 2 项 → 实际 0 项」或「全为重复任务 + 改优先级却整批早退」。
+  static bool batchTransformChanged(Task original, Task next) =>
+      !identical(next, original) &&
+      jsonEncode(next.toJson()) != jsonEncode(original.toJson());
+
   /// 返回实际更新的条数；未命中的 id 静默跳过。
   /// P0-1：对 [ids] 批量施加 [transform]，返回实际更新条数。
   ///
@@ -5370,10 +5453,9 @@ class TaskProvider extends ChangeNotifier {
       // P2-3（v3.2.0 审计）：transform 未产生任何字段变化 = 本条无事可做
       // （如无截止日期任务的「顺延」）。_applyTaskUpdate 只判 id 是否命中，
       // 旧实现会把这种 no-op 计进「已更新 N 条」并给出肯定文案。
-      // copyWith 会造新实例，故按序列化结果比较而非 identical。
-      if (identical(next, t) || jsonEncode(next.toJson()) == jsonEncode(t.toJson())) {
-        continue;
-      }
+      // N2-P3-7（v3.2.2 审计）：判据抽成 [batchTransformChanged]，批量编辑弹层
+      // 的「将更新 N 项」预演与这里的实际计数共用同一口径。
+      if (!batchTransformChanged(t, next)) continue;
       if (_applyTaskUpdate(next)) changed++;
     }
     var saved = true;

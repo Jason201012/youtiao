@@ -164,8 +164,9 @@ class _NoteTextState extends State<_NoteText> {
       // 这期间用户真正切出 App 再回来可免验证。
       final started = await AppLockProvider.launchWithExemption(() async {
         if (!await canLaunchUrl(uri)) return false;
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-        return true;
+        // N2-P3-6（v3.2.2 审计）：launchUrl 在「有注册 Activity 但拉起失败」时
+        // 返回 false 而不抛异常，旧实现固定 true 会让豁免标记残留整整 90 秒。
+        return await launchUrl(uri, mode: LaunchMode.externalApplication);
       });
       if (!started && context.mounted) _tip(context, '没有可打开链接的应用');
     } catch (_) {
@@ -539,15 +540,14 @@ class TaskDetailScreen extends StatelessWidget {
                         onPressed: () async {
                           final picked = await showDatePicker(
                             context: context,
-                            initialDate:
-                                DateTime.now().add(const Duration(days: 1)),
+                            // N2-P3-4（v3.2.2 审计）：日历日加法，DST 日不会偏 1 小时。
+                            initialDate: addCalendarDays(DateTime.now(), 1),
                             firstDate: DateTime.now(),
                             // U3-2（v3.0.0 审计）：上限从 1 年放宽到 3 年——
                             // 「暂停直到…」是长休学场景的合法入口，固定 1 年
                             // 且无说明会让用户以为只支持一年。上限与
                             // Task.pausedUntilDate 旧数据回退推导的扫描窗一致。
-                            lastDate:
-                                DateTime.now().add(const Duration(days: 366 * 3)),
+                            lastDate: addCalendarDays(DateTime.now(), 366 * 3),
                           );
                           if (picked == null || !context.mounted) return;
                           // 快照取**操作时刻**的当前对象：暂停期间若他处又改过
@@ -703,11 +703,10 @@ class TaskDetailScreen extends StatelessWidget {
                           final messenger = ScaffoldMessenger.of(context);
                           final picked = await showDatePicker(
                             context: context,
-                            initialDate:
-                                DateTime.now().add(const Duration(days: 1)),
+                            // N2-P3-4（v3.2.2 审计）：同上，统一日历日边界。
+                            initialDate: addCalendarDays(DateTime.now(), 1),
                             firstDate: DateTime.now(),
-                            lastDate:
-                                DateTime.now().add(const Duration(days: 365)),
+                            lastDate: addCalendarDays(DateTime.now(), 365),
                           );
                           if (picked != null) {
                             final dayLabel = '${picked.month}月${picked.day}日';

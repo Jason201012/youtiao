@@ -453,8 +453,10 @@ class _TaskSheetState extends State<TaskSheet> {
 
   Future<void> _pickDate() async {
     final now = DateTime.now();
-    final first = now.subtract(const Duration(days: 365));
-    final last = now.add(const Duration(days: 365 * 5));
+    // N2-P3-4（v3.2.2 审计）：日期选择边界统一走日历日加法——`Duration(days: N)`
+    // 是 N×24 小时，DST 切换日会让 firstDate / lastDate 的本地钟点偏移 1 小时。
+    final first = addCalendarDays(now, -365);
+    final last = addCalendarDays(now, 365 * 5);
     final picked = await showDatePicker(
       context: context,
       // M15（v3.0.8 审计）：initialDate 夹取到 [first, last]——久逾期任务的
@@ -488,8 +490,10 @@ class _TaskSheetState extends State<TaskSheet> {
   /// 选择开始日期：默认今天；保留既有时间或默认 09:00。
   Future<void> _pickStartDate() async {
     final now = DateTime.now();
-    final first = now.subtract(const Duration(days: 365));
-    final last = now.add(const Duration(days: 365 * 5));
+    // N2-P3-4（v3.2.2 审计）：日期选择边界统一走日历日加法——`Duration(days: N)`
+    // 是 N×24 小时，DST 切换日会让 firstDate / lastDate 的本地钟点偏移 1 小时。
+    final first = addCalendarDays(now, -365);
+    final last = addCalendarDays(now, 365 * 5);
     final picked = await showDatePicker(
       context: context,
       // M15（v3.0.8 审计）：同 _pickDate 夹取。
@@ -605,7 +609,8 @@ class _TaskSheetState extends State<TaskSheet> {
 
   Future<void> _pickRepeatUntil() async {
     final now = DateTime.now();
-    final last = now.add(const Duration(days: 3650));
+    // N2-P3-4（v3.2.2 审计）：同上，DST 日 +3650×24h 会偏一小时。
+    final last = addCalendarDays(now, 3650);
     final picked = await showDatePicker(
       context: context,
       // M15（v3.0.8 审计）：_repeatUntilDate 可能被 endRepeat 写成**昨天**

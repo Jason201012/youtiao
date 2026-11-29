@@ -166,17 +166,23 @@ class DataHealthService {
     }
 
     // 4) 超期回收站条目：与 TaskProvider._cleanupTrashIfNeeded 同口径
-    //    （deletedAt 严格早于保留期截点；无 deletedAt 视为新近，保留）。
+    //    （dateOnly(deletedAt) <= 今天 − 保留期；无 deletedAt 视为新近，保留）。
     //    P3-13（v2.9.9 审计）：门槛 `> 0`——保留期 UI 选项为 7/30/90/-1，
     //    「-1 = 永不清理」是唯一收口语义；若将来把「0」当「不清理」引入，
     //    旧判据 `>= 0` 会令 cutoff=now、全部条目被判超期并永久删除。
+    //    N2-P3-4（v3.2.2 审计）：旧实现用 `n.subtract(Duration(days: N))` 的
+    //    精确时刻比较，DST 切换日的 23/25 小时会把截点钟点偏移 1 小时，同一条
+    //    任务在体检里「已超期」、自动清理却保留（或反之）；「已存放 N 天」又
+    //    用 calendarDaysBetween，三处判据不同源。现统一走日历日减法 + date-only
+    //    比较，与自动清理 / 原生午夜路径逐位一致。
     if (trashRetentionDays > 0) {
-      final cutoff = n.subtract(Duration(days: trashRetentionDays));
-      final todayDate = DateTime(n.year, n.month, n.day);
+      final todayDate = dateOnlyOf(n);
+      final cutoffDate = addCalendarDays(todayDate, -trashRetentionDays);
       for (final t in trash) {
         final d = t.deletedAt;
-        if (d == null || !d.isBefore(cutoff)) continue;
-        final deletedDate = DateTime(d.year, d.month, d.day);
+        if (d == null) continue;
+        final deletedDate = dateOnlyOf(d);
+        if (deletedDate.isAfter(cutoffDate)) continue;
         final days = calendarDaysBetween(deletedDate, todayDate);
         issues.add(DataHealthIssue(
           type: DataHealthIssueType.staleTrash,

@@ -225,13 +225,13 @@ class HomeScreenState extends State<HomeScreen> {
     if (n == null) return;
     // N-P3-4（v3.2.1 审计）：count == 0 时旧实现直接 return——弹层关闭、列表毫无
     // 变化、选择态还在，用户只能怀疑「点了没反应」。现在照样退出多选并说明原因。
+    // N2-P3-7（v3.2.2 审计）：原因文案由弹层按实际选择生成（重复任务 / 无截止 /
+    // 未选维度 / 已是目标状态），不再用一句「已是目标状态」掩盖全部情况。
     if (n.count == 0) {
       _exitSelect();
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(n.skippedRepeating > 0
-            ? '本次没有可更新的任务：${n.skippedRepeating} 条为重复任务，'
-                '请在详情页使用「仅此一次改期」'
-            : '本次没有可更新的任务（所选项已是目标状态）'),
+        content: Text('本次没有可更新的任务：'
+            '${n.noChangeReason ?? '所选项已是目标状态'}'),
       ));
       return;
     }
@@ -250,8 +250,11 @@ class HomeScreenState extends State<HomeScreen> {
     showUndoSnackBar(
       context,
       // P2-3（v3.2.0 审计）：重复任务被跳过的条数如实带出，不再只报「已更新 N 条」。
+      // N2-P3-7（v3.2.2 审计）：旧文案「已跳过 N 条重复任务」在「日期 + 其它维度」
+      // 混合模式下与事实相反——这些任务的优先级 / 分类 / 标签 / 置顶是生效的。
+      // 现只说「日期未改动」，不否定其它字段的更新。
       content: undoContent('已更新 $n.count 条任务'
-          '${n.skippedRepeating > 0 ? '；已跳过 ${n.skippedRepeating} 条重复任务（请在详情页使用「仅此一次改期」）' : ''}'),
+          '${n.dateSkipped > 0 ? '；${n.dateSkipped} 条重复任务的日期未改动（日期可在详情页「仅此一次改期」）' : ''}'),
       expiredHint: '这 $n.count 条任务的撤销窗口已结束',
       // P2-2（v2.9.6 审计）：undoBatchEdit 返回是否真正生效，失效时由
       // showUndoSnackBar 统一提示「撤销已失效」。

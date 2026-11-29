@@ -173,9 +173,14 @@ class HabitProvider extends ChangeNotifier {
       _checkIns
         ..clear()
         ..addAll(await db.loadCheckIns());
+      // N2-P3-3（v3.2.2 审计）：安全模式标志必须在回填**之前**解除。
+      // 旧实现在回填之后才置 false，而 _persistCheckIns 首行就是
+      // `if (_dbLoadFailed) return false;`——「启动读库失败 → 点重试 → 重试成功」
+      // 这条路径上回填只改内存、一条都不写库（标志在 load 全程仍为 true），
+      // 下次冷启动又按新目标追溯重写历史。此处读库已成功，写库不应再被拒。
+      _dbLoadFailed = false; // 读库成功即脱离安全模式
       // N-P2-3（v3.2.1 审计）：存量打卡的目标快照回填（幂等，见方法注释）。
       await _backfillTargetSnapshots();
-      _dbLoadFailed = false; // 加载成功即脱离安全模式
     } catch (e, stack) {
       AppLog.d('HabitProvider 加载失败（习惯/打卡暂不可用）：$e\n$stack');
       _habits.clear();
@@ -209,7 +214,13 @@ class HabitProvider extends ChangeNotifier {
     _checkIns
       ..clear()
       ..addAll(filled);
-    await _persistCheckIns();
+    // N2-P3-3（v3.2.2 审计）：落盘结果必须消费。失败时内存快照仍生效，后续任意
+    // 打卡 / 删除 / 批量写入都会全量重写 checkIns，天然自愈；这里先如实记日志，
+    // 不再把「已回填并落库」当成无条件成立。
+    final ok = await _persistCheckIns();
+    if (!ok) {
+      AppLog.d('HabitProvider 存量打卡目标快照回填未落库，将在下一次写入时自愈');
+    }
   }
 
   /// 为缺目标快照的打卡按 [habits] 的当前目标补齐（纯函数，回填与恢复共用）。

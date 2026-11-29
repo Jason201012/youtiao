@@ -1,6 +1,7 @@
 import 'package:todolist/services/app_log.dart';
 import 'package:todolist/services/calendar_date.dart';
 import 'package:todolist/models/task.dart';
+import 'package:todolist/models/task_event.dart';
 import 'package:todolist/services/habit_nudge.dart';
 import 'package:todolist/services/notification_service.dart';
 import 'package:todolist/state/focus_provider.dart';
@@ -88,11 +89,11 @@ DailyBrief buildEveningBriefFromState(
   final now = forDay ?? DateTime.now();
   var completedToday = 0;
   for (final t in task.tasks) {
-    if (t.done &&
-        t.completedAt != null &&
-        _sameDay(t.completedAt!, now)) {
-      completedToday++;
-    }
+    // U-4（v3.2.2 审计）：旧实现直读 `done && completedAt`，只覆盖一次性任务；
+    // 重复任务只写 doneDates 的异常数据（导入 / 备份恢复可能带入）不会计入，
+    // 而看板 / 今日页 / 筛选都走 isTaskCompletedOn，四入口会分叉。
+    // 现统一消费同一判据（内部按 Task.isDoneOn 分流 doneDates / completedAt）。
+    if (isTaskCompletedOn(t, now)) completedToday++;
   }
   // P2-1：专注 / 习惯三项同样按 [now]（投递日）聚合，与上方任务口径对齐。
   // 此前取的是「本机当前日」，晚简报被重排到次日投递时会出现

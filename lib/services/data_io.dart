@@ -171,15 +171,15 @@ class DataIo {
   static Future<void> shareFile(File file, {String mimeType = 'application/json'}) async {
     // U-1：分享面板属于当前操作，返回时豁免一次应用锁重新上锁。
     // N-P3-8（v3.2.1 审计）：分享面板没起来（抛异常）时立即清标记。
-    AppLockProvider.markExternalActivity();
-    try {
-      await SharePlus.instance.share(
+    // N2-P3-6（v3.2.2 审计）：share() 在部分平台不抛异常，而是以非 success 的
+    // ShareResult 正常返回；旧实现只 catch 异常，这类"没真正分享出去"的路径会
+    // 留下 90 秒免验证窗口。统一走 launchWithExemption 并按真实结果裁决。
+    await AppLockProvider.launchWithExemption(() async {
+      final result = await SharePlus.instance.share(
         ShareParams(files: [XFile(file.path, mimeType: mimeType)]),
       );
-    } catch (_) {
-      AppLockProvider.clearExternalActivity();
-      rethrow;
-    }
+      return result.status == ShareResultStatus.success;
+    });
   }
 
   /// 把图片字节写入临时目录并唤起系统分享面板（微信/QQ/相册等）。
@@ -192,19 +192,17 @@ class DataIo {
     final dir = await getTemporaryDirectory();
     final file = File('${dir.path}/$fileName');
     await file.writeAsBytes(bytes, flush: true);
-    AppLockProvider.markExternalActivity();
-    try {
-      await SharePlus.instance.share(
+    // N2-P3-6（v3.2.2 审计）：同 shareFile——share() 的非 success 返回也要
+    // 清掉豁免，不能只依赖异常分支。
+    await AppLockProvider.launchWithExemption(() async {
+      final result = await SharePlus.instance.share(
         ShareParams(
           files: [XFile(file.path, mimeType: 'image/png')],
           text: text,
         ),
       );
-    } catch (_) {
-      // N-P3-8（v3.2.1 审计）：同 shareFile，失败即清除豁免。
-      AppLockProvider.clearExternalActivity();
-      rethrow;
-    }
+      return result.status == ShareResultStatus.success;
+    });
   }
 
   /// 把 PNG 字节保存到系统相册（Pictures/有条），Android 10+ 走 MediaStore 免权限。

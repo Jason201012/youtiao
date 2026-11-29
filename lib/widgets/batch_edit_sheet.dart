@@ -37,6 +37,60 @@ class BatchEditSheet {
       builder: (ctx) => SheetMessageHost(child: _BatchEditBody(ids: ids)),
     );
   }
+
+  /// N2-P2-1 / N2-P3-7（v3.2.2 审计）：批量编辑的**预演**纯函数。
+  ///
+  /// 返回 `(将更新, 完全无变化, 日期跳过的重复任务, 无截止被跳过)`。
+  /// 判据与 [TaskProvider.batchUpdateAs] 共用 [TaskProvider.batchTransformChanged]，
+  /// 因此确认弹窗的「将更新 N 项」与实际落库结果严格一致。测试可直接调用本方法
+  /// 钉死「全为重复任务 + 优先级」「全为无截止任务」两条旧实现会算成 0 的路径。
+  static (int, int, int, int) previewChanges(
+    List<Task> targets,
+    Task Function(Task) transform, {
+    required bool dateChanging,
+  }) {
+    var willUpdate = 0;
+    var noDueSkipped = 0;
+    for (final t in targets) {
+      final next = transform(t);
+      if (TaskProvider.batchTransformChanged(t, next)) {
+        willUpdate++;
+      } else if (dateChanging && !t.isRepeating && t.dueDate == null) {
+        // 重复任务的日期跳过已有独立口径，这里只统计非重复任务的「无截止」。
+        noDueSkipped++;
+      }
+    }
+    final dateSkipped = dateChanging
+        ? targets.where((t) => t.isRepeating).length
+        : 0;
+    return (willUpdate, targets.length - willUpdate, dateSkipped, noDueSkipped);
+  }
+
+  /// N2-P3-7（v3.2.2 审计）：零变更时按真实原因给文案。
+  ///
+  /// 旧实现只有「已是目标状态」一句，对「全为重复任务」「全无截止任务」都不成立；
+  /// 反过来「全是重复任务」的一句又把「没选日期却也什么都没选」误说成重复任务问题。
+  static String noChangeReason({
+    required int total,
+    required bool dateChanging,
+    required bool otherDims,
+    required int dateSkipped,
+    required int noDueSkipped,
+  }) {
+    if (!dateChanging && !otherDims) return '未选择任何要修改的维度';
+    if (dateChanging && !otherDims && total > 0 && dateSkipped == total) {
+      return '$total 条均为重复任务，日期改动请在详情页使用「仅此一次改期」';
+    }
+    if (dateChanging && total > 0 && noDueSkipped == total) {
+      return '$total 条均无截止日期，无法按所选日期改动';
+    }
+    if (dateChanging &&
+        total > 0 &&
+        dateSkipped + noDueSkipped == total) {
+      return '所选任务为重复任务或无截止日期，本次没有可实际生效的改动';
+    }
+    return '所选项已是目标状态';
+  }
 }
 
 /// 批量编辑的返回值（[TaskProvider.batchUpdateAs] 的 `(batchId, count, saved)`
@@ -45,14 +99,31 @@ class BatchEditSheet {
 /// [batchId] 供 [TaskProvider.undoBatchEdit] 定向撤销；[count] 为实际更新条数；
 /// [saved] 为本次批量落盘是否成功（P2-2，v3.0.7 审计——旧实现丢弃 `_persist()`
 /// 结果，DB 异常时横幅照弹、重启回退且零反馈；无实际变更时恒 true）。
-/// [skippedRepeating] 为因「重复任务不支持批量改期」被跳过的条数（P2-3，v3.2.0）。
+///
+/// N2-P2-1 / N2-P3-7（v3.2.2 审计）：把旧的单字段 `skippedRepeating` 拆成三个
+/// 互不混淆的口径：
+/// - [dateSkipped]：日期维度对重复任务无效而跳过的条数（**其它已选字段照常生效**，
+///   不能说成「整条已跳过」）；
+/// - [noDueSkipped]：因无截止日期而无法按日期改动的条数；
+/// - [unchanged]：transform 预演后完全无字段变化的条数。
+/// [noChangeReason] 由弹层按实际选择给出，文案不再把「无截止」误说成「已是目标状态」。
 class BatchEditResult {
   final int batchId;
   final int count;
   final bool saved;
-  final int skippedRepeating;
-  const BatchEditResult(this.batchId, this.count,
-      {this.saved = true, this.skippedRepeating = 0});
+  final int dateSkipped;
+  final int noDueSkipped;
+  final int unchanged;
+  final String? noChangeReason;
+  const BatchEditResult(
+    this.batchId,
+    this.count, {
+    this.saved = true,
+    this.dateSkipped = 0,
+    this.noDueSkipped = 0,
+    this.unchanged = 0,
+    this.noChangeReason,
+  });
 }
 
 /// 截止日期改动模式。
@@ -104,19 +175,12 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
     setState(() => _applying = true);
     final provider = context.read<TaskProvider>();
     // F1：二次确认 + 影响前瞻——批量编辑一次性改写 N 条且无快照，先让用户确认。
-    final count = widget.ids.length;
+    final targets = widget.ids.map(provider.byId).whereType<Task>().toList();
+    final count = targets.length;
     // P2-3（v3.2.0 审计）：重复任务的循环落点由 repeatMinute / repeatsOn 决定，
     // 改 dueDate 完全不生效——与日历拖拽「重复任务不支持改期」的既有口径必须一致。
     // 仅在选择了日期改动维度时排除，优先级 / 分类 / 标签 / 置顶仍可批量修改。
     final dateChanging = _due != _DueMode.keep;
-    final repeatingIds = dateChanging
-        ? widget.ids
-            .map(provider.byId)
-            .whereType<Task>()
-            .where((t) => t.isRepeating)
-            .map((t) => t.id)
-            .toSet()
-        : <String>{};
     // 追加标签：支持逗号 / 空格分隔，去重、去空，不覆盖已有标签。
     final tags = _tagCtl.text
         .split(RegExp(r'[,，\s]+'))
@@ -125,45 +189,6 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
         .toList();
     final otherDims =
         _priority != null || _category != null || _pinned != null || tags.isNotEmpty;
-    // N-P3-4（v3.2.1 审计）：确认文案的计数口径。旧实现只写「将更新 N 项」+
-    // 「将跳过 M 条」，而 N 是**已选总数**（含被跳过的 M），用户读成 N+M 条。
-    // 现在显式给出「已选 X 项：将更新 Y 项，跳过 Z 项」。
-    final skippedCount = repeatingIds.length;
-    final willUpdate =
-        (dateChanging || otherDims) ? (count - skippedCount) : 0;
-    if (willUpdate == 0) {
-      // 全部任务都改不动（选了日期但全是重复任务 / 一个维度都没选）：不弹确认、
-      // 不落库，直接把结果交回调用方提示并退出多选。
-      Navigator.pop(
-          context, BatchEditResult(0, 0, skippedRepeating: skippedCount));
-      return;
-    }
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: const Text('确认批量编辑？'),
-        content: Text(
-          '已选 $count 项：将更新 $willUpdate 项'
-          '${_due == _DueMode.plusDays ? '（按「+N 天」顺延截止日期）' : ''}'
-          '${skippedCount == 0 ? '' : '，跳过 $skippedCount 条重复任务（日期改动对重复任务无效，请在详情页使用「仅此一次改期」）'}。'
-          '此操作可被撤销。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(d, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(d, true),
-            child: const Text('应用'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) {
-      if (mounted) setState(() => _applying = false);
-      return;
-    }
 
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -173,8 +198,9 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
     final days = rawDays == null ? null : rawDays.clamp(0, 3650);
     // P2-24：「+N 天」模式下输入非法（空 / 非数字）时不应让 batchUpdate 静默通过。
     // 旧逻辑：rawDays == null → days == null → 内部 `days != null` 判空，update 整体
-    // 跳过、用户却看到「应用成功」——> 无任何变化、也无任何提示。
-    // 现显式拒绝：弹错提示并 return，不调用 batchUpdate。
+    // 跳过、用户却看到「应用成功」——无任何变化、也无任何提示。
+    // N2-P3-7（v3.2.2 审计）：校验提前到预演之前——否则非法输入会先算出
+    // willUpdate=0 并直接退出弹层，用户连「请输入合法天数」都看不到。
     if (_due == _DueMode.plusDays && (rawDays == null || days == null)) {
       showSheetSnackBar(context,
         const SnackBar(content: Text('请输入 0 - 3650 之间的天数')),
@@ -182,6 +208,7 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
       if (mounted) setState(() => _applying = false);
       return;
     }
+
     // 把「改期 + 字段覆盖」收敛成单一 transform：预演与实际落库共用同一份口径，
     // 不会出现「提示了但其实没事 / 没事但提示了」。
     Task transform(Task t) {
@@ -228,9 +255,68 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
       return nt;
     }
 
+    // N2-P2-1 / N2-P3-7（v3.2.2 审计）：计数改为对 targets 逐条预演 transform，
+    // 用与 batchUpdateAs 相同的 [TaskProvider.batchTransformChanged] 判据。
+    // 旧实现 `willUpdate = (dateChanging || otherDims) ? count − repeatingCount : 0`
+    // 在全为重复任务 + 改优先级时算成 0 并直接 pop，用户选的其它维度被整体丢弃
+    // （探针 C）；对无截止任务 / 已是目标状态的任务也会多报「将更新」。
+    final preview =
+        BatchEditSheet.previewChanges(targets, transform, dateChanging: dateChanging);
+    final willUpdate = preview.$1;
+    final unchanged = preview.$2;
+    final dateSkipped = preview.$3;
+    final noDueSkipped = preview.$4;
+    if (willUpdate == 0) {
+      // 没有任何字段会变：不弹确认、不落库，把精确原因交给调用方提示并退出多选。
+      Navigator.pop(
+        context,
+        BatchEditResult(
+          0,
+          0,
+          dateSkipped: dateSkipped,
+          noDueSkipped: noDueSkipped,
+          unchanged: unchanged,
+          noChangeReason: BatchEditSheet.noChangeReason(
+            total: count,
+            dateChanging: dateChanging,
+            otherDims: otherDims,
+            dateSkipped: dateSkipped,
+            noDueSkipped: noDueSkipped,
+          ),
+        ),
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('确认批量编辑？'),
+        content: Text(
+          '已选 $count 项：将更新 $willUpdate 项'
+          '${unchanged == 0 ? '' : '，无变化 $unchanged 项'}'
+          '${dateSkipped == 0 ? '' : '；$dateSkipped 条重复任务的日期不改动（其它已选字段照常生效）'}'
+          '${_due == _DueMode.plusDays ? '（按「+N 天」顺延截止日期）' : ''}。'
+          '此操作可被撤销。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(d, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(d, true),
+            child: const Text('应用'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) {
+      if (mounted) setState(() => _applying = false);
+      return;
+    }
+
     // P3-5：预演「改期后截止提醒即永久失效」的条数并提示。典型场景是「顺延到今天」
     // 而原时刻已过——此前只有新建 / 编辑弹层有这条警告，这里补齐口径一致。
-    final targets = widget.ids.map(provider.byId).whereType<Task>().toList();
     final dead = PastDueGuard.countDeadAfter(targets, transform, now);
     if (dead > 0) {
       final go = await PastDueGuard.confirm(
@@ -252,8 +338,17 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
     // 任务粒度跳过，其余维度（优先级 / 分类 / 标签 / 置顶）对重复任务照常生效。
     final r = await provider.batchUpdateAs(widget.ids, transform);
     if (!mounted) return;
-    Navigator.pop(context, BatchEditResult(r.$1, r.$2,
-        saved: r.$3, skippedRepeating: skippedCount));
+    Navigator.pop(
+      context,
+      BatchEditResult(
+        r.$1,
+        r.$2,
+        saved: r.$3,
+        dateSkipped: dateSkipped,
+        noDueSkipped: noDueSkipped,
+        unchanged: unchanged,
+      ),
+    );
   }
 
   @override

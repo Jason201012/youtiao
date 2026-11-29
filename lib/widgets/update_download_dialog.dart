@@ -190,8 +190,9 @@ class _DownloadBodyState extends State<_DownloadBody> {
     // 不再让残留豁免给下一次真正的切出返回开门。
     final started = await AppLockProvider.launchWithExemption(() async {
       if (!await canLaunchUrl(uri)) return false;
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-      return true;
+      // N2-P3-6（v3.2.2 审计）：如实透传 launchUrl 返回值——false 表示有
+      // 可处理 Activity 但仍未拉起，不能留下 90 秒免验证窗口。
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
     });
     if (!started && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(

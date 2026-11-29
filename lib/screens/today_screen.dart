@@ -162,7 +162,9 @@ class _CoreGrid extends StatelessWidget {
       // completedToday` 在「今日完成」改为完成日口径后会把「提前完成未来任务」
       // 也算成今日已办的减项，数字偏小。
       _Item(value: '${today.pendingTasks.length}', label: '今日待办'),
-      _Item(value: '${today.completedToday}', label: '今日已完成'),
+      // U-2（v3.2.2 审计）：完成日口径会把「提前完成未来任务」也算进来，与
+      // 「今日待办」不再满足加法关系，直接标注来源，避免用户以为两个数算错。
+      _Item(value: '${today.completedToday}', label: '今日已完成（含提前完成）'),
       _Item(value: '${today.focusMinutes}', label: '今日专注(分)'),
       _Item(value: habitValue, label: '习惯打卡'),
     ];
@@ -171,6 +173,11 @@ class _CoreGrid extends StatelessWidget {
       children: [
         Text('今日核心',
             style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        // U-3（v3.2.2 审计）：todoCount 此前在 lib/ 内零消费，只剩测试在断言。
+        // 这里恢复它的展示位：事件口径的「今日事务总数」= 待办 + 当日已办，
+        // 与下方「今日已完成（含提前完成）」是两套口径，不再让人误读为死字段。
+        Text('今日事务 ${today.todoCount} 项（待办 + 当日已办）',
+            style: TextStyle(fontSize: 12, color: ext.meta)),
         const SizedBox(height: 12),
         GridView.count(
           crossAxisCount: 2,

@@ -145,6 +145,9 @@ class BoardScreen extends StatelessWidget {
                             // N-P3-1（v3.2.1 审计）：口径改名「今日完成」——按完成日
                             // 统计，与首页「今日完成」筛选、晚简报同一句话。
                             label: '今日完成',
+                            // U-1（v3.2.2 审计）：与大卡「当日事件完成」并列时
+                            // 必须点明口径，否则用户会拿两个不同分母的完成数互减。
+                            subtitle: '按勾选日统计',
                             valueColor: progressColor,
                             // P2-5（v3.2.0 审计）：同上，跳「仅当日已完成」。
                             onTap: () => provider.requestHomeWithFilter(
