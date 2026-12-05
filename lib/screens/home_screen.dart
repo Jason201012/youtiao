@@ -253,8 +253,11 @@ class HomeScreenState extends State<HomeScreen> {
       // N2-P3-7（v3.2.2 审计）：旧文案「已跳过 N 条重复任务」在「日期 + 其它维度」
       // 混合模式下与事实相反——这些任务的优先级 / 分类 / 标签 / 置顶是生效的。
       // 现只说「日期未改动」，不否定其它字段的更新。
-      content: undoContent('已更新 $n.count 条任务'
-          '${n.dateSkipped > 0 ? '；${n.dateSkipped} 条重复任务的日期未改动（日期可在详情页「仅此一次改期」）' : ''}'),
+      content: undoContent(BatchEditSheet.successMessage(
+        count: n.count,
+        dateSkipped: n.dateSkipped,
+        noDueSkipped: n.noDueSkipped,
+      )),
       expiredHint: '这 $n.count 条任务的撤销窗口已结束',
       // P2-2（v2.9.6 审计）：undoBatchEdit 返回是否真正生效，失效时由
       // showUndoSnackBar 统一提示「撤销已失效」。

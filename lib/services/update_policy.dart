@@ -50,6 +50,11 @@ class UpdatePolicy {
   /// 明确拒绝 `/` `\` 与 `..`，杜绝拼进文件路径。
   static final RegExp versionRe = RegExp(r'^\d+\.\d+\.\d+[A-Za-z0-9.+\-]*$');
 
+  /// 当前（最新）发布仓的 release 页前缀。换仓时只改这一处，清单解析兜底
+  /// 自动跟随，避免 `update.json` / 白名单 / 兜底 URL 三处再次分叉。
+  static const String currentReleaseUrlPrefix =
+      'https://gitee.com/jason1012/youtiao-releases-5/releases';
+
   /// 作者拥有的发布仓（APK 直链前缀，锁定 owner + repo + 路径）。
   ///
   /// 只校验 host 是不够的：`https://gitee.com/<任意人>/<任意仓>/releases/download/...`
@@ -60,12 +65,17 @@ class UpdatePolicy {
   /// 100% 被白名单拒绝，更新分发链整体断裂。换仓必须**清单与客户端双侧同步**；
   /// `test/v301_audit_fix_test.dart` 的发版护栏会读取仓库根 update.json 断言
   /// 两个 URL 都落在本清单内，未来换仓漏改此处 CI 直接红。
+  ///
+  /// P1-1（v3.2.3 审计）：Gitee releases-4 配额满后 v3.2.3 清单已迁 releases-5，
+  /// 但本白名单与 [UpdateChecker.parseManifest] 的兜底仍停在 -4，旧版本用户
+  /// 应用内下载与浏览器兜底双双失效。此处补齐 -5；历史仓保留仅供旧清单解析。
   static const List<String> apkUrlPrefixes = <String>[
     'https://gitee.com/jason1012/youtiao/releases/download/',
     'https://gitee.com/jason1012/youtiao-releases/releases/download/',
     'https://gitee.com/jason1012/youtiao-releases-2/releases/download/',
     'https://gitee.com/jason1012/youtiao-releases-3/releases/download/',
     'https://gitee.com/jason1012/youtiao-releases-4/releases/download/',
+    'https://gitee.com/jason1012/youtiao-releases-5/releases/download/',
   ];
 
   /// 发行版页面（releaseUrl）前缀白名单：只允许作者各发布仓的 releases 页。
@@ -77,7 +87,13 @@ class UpdatePolicy {
     // P1-1（v3.0.1 审计）：与 apkUrlPrefixes 同步补 releases-4——否则清单
     // releaseUrl 被静默丢弃，「浏览器下载」兜底外跳回落旧仓 -3 的 tag 页。
     'https://gitee.com/jason1012/youtiao-releases-4/releases',
+    // P1-1（v3.2.3 审计）：当前发布仓，-4 配额满后承接 v3.2.3 及后续版本。
+    currentReleaseUrlPrefix,
   ];
+
+  /// 生成当前发布仓的 tag 页兜底 URL（tag 先过净化，防路径穿越 / 注入）。
+  static String currentReleaseTagUrl(String tag) =>
+      '$currentReleaseUrlPrefix/tag/${sanitizeTag(tag)}';
 
   /// 主机白名单（含子域）。Gitee 附件下载会 302 到 `foruda.gitee.com` 之类的
   /// 对象存储子域，故不能用「路径前缀」约束后续跳，只能约束主机。

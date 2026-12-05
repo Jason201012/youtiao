@@ -143,9 +143,10 @@ App 内的更新流程已内置同一道校验（下载后比对 `update.json` �
 - ≤ v2.4.0：**[youtiao-releases](https://gitee.com/jason1012/youtiao-releases/releases)**（配额已满）
 - v2.4.1 ~ v2.7.7：**[youtiao-releases-2](https://gitee.com/jason1012/youtiao-releases-2/releases)**（配额已满）
 - v2.7.8 ~ v3.0.0：**[youtiao-releases-3](https://gitee.com/jason1012/youtiao-releases-3/releases)**（配额已满，只读保留）
-- **v3.0.1 起：[youtiao-releases-4](https://gitee.com/jason1012/youtiao-releases-4/releases)**（当前）
+- v3.0.1 ~ v3.2.2：**[youtiao-releases-4](https://gitee.com/jason1012/youtiao-releases-4/releases)**（配额已满，只读保留）
+- **v3.2.3 起：[youtiao-releases-5](https://gitee.com/jason1012/youtiao-releases-5/releases)**（当前；U-4，v3.2.3 审计：README 旧文案仍把 releases-4 标为最新）
 
-- 📥 全部发行版列表（最新）：<https://gitee.com/jason1012/youtiao-releases-4/releases>（U2-2，v3.0.5 审计：改用**不带硬编码版本号**的稳定链接，发版无需同步改 README）
+- 📥 全部发行版列表（最新）：<https://gitee.com/jason1012/youtiao-releases-5/releases>（U2-2，v3.0.5 审计：改用**不带硬编码版本号**的稳定链接，发版无需同步改 README）
 
 ## 📁 项目结构
 

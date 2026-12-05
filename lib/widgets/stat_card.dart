@@ -24,30 +24,45 @@ class StatCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final ext = appColors(context);
     final child = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      // U-1（v3.2.3 审计）：副标题此前只加在「今日完成」一张卡上，Column 自适应
+      // 高度把该卡撑高约 12–14px，三卡顶边 / 底边都不齐。统一固定高度 + 预留
+      // 副标题行；FittedBox 让 320dp / 大字体下内容整体缩小而不是溢出裁切。
+      height: 76,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
         color: Theme.of(context).colorScheme.surface,
         borderRadius: BorderRadius.circular(AppColors.cardRadius),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Text(
-            value,
-            style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: valueColor),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: ext.meta),
-          ),
-          if (subtitle != null)
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.centerLeft,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
             Text(
-              subtitle!,
-              style: TextStyle(fontSize: 10, color: ext.meta),
+              value,
+              maxLines: 1,
+              style: TextStyle(
+                  fontSize: 24, fontWeight: FontWeight.bold, color: valueColor),
             ),
-        ],
+            const SizedBox(height: 3),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  fontSize: 12, fontWeight: FontWeight.w500, color: ext.meta),
+            ),
+            if (subtitle != null)
+              Text(
+                subtitle!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: ext.meta),
+              ),
+          ],
+        ),
       ),
     );
     if (onTap == null) return child;

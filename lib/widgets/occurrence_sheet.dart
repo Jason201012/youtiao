@@ -20,6 +20,16 @@ import 'package:todolist/widgets/undo_snack_bar.dart';
 import 'package:todolist/widgets/task_toggle_undo.dart';
 import 'package:todolist/widgets/sheet_message.dart'; // P2-8：弹层内消息宿主
 
+/// P3-1（v3.2.3 审计）：副本写盘失败后的**唯一文案**。
+///
+/// 旧文案说「已跳过 <目标日>」，但 [TaskProvider.rescheduleOnceOccurrence] 在
+/// addTask 失败时会撤销本次跳过并恢复完成态——原日期保持不变，目标日也没有副本；
+/// 且 `<目标日>` 本来就不是被跳过的原日期。两处调用点（occurrence 弹层 / 任务详情）
+/// 共用本函数，避免再次出现「一处改了另一处没改」。
+String rescheduleCopyFailedMessage({required bool rollbackFailed}) => rollbackFailed
+    ? '本次改期未生效（副本写入失败）；原日期可能仍为跳过，建议重启后检查'
+    : '本次改期未生效（原日期保持不变），副本写入失败，请重试';
+
 class OccurrenceSheet {
   static Future<void> show(
     BuildContext context,
@@ -173,7 +183,8 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
             : r.noop
                 ? '无需改期（目标日就是原日）'
                 : r.copyFailed
-                    ? '已跳过 $dayLabel，但副本写入失败（目标日暂无该任务，请重试）'
+                    ? rescheduleCopyFailedMessage(
+                        rollbackFailed: r.rollbackFailed)
                     : r.coveredByLoop
                         ? '已移到 $dayLabel（该日本就是循环日，由原循环覆盖，无需另建副本）'
                         : '已移到 $dayLabel（已新建一次性副本）';

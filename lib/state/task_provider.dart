@@ -512,6 +512,16 @@ class TaskProvider extends ChangeNotifier {
   @visibleForTesting
   bool forceRescheduleCopyFailForTest = false;
 
+  /// P3-5（v3.2.3 审计）：测试钩子——让副本失败回滚链的**最终全量写**固定失败，
+  /// 用于钉死 `rollbackFailed` 必须如实回传给 UI。生产路径恒 false。
+  @visibleForTesting
+  bool forceRollbackPersistFailForTest = false;
+
+  /// P3-5（v3.2.3 审计）：测试钩子——让 [unskipOccurrence] 在内存回滚后
+  /// 返回落盘失败（不改内存），用于验证调用方会补一次全量写自愈。
+  @visibleForTesting
+  bool forceUnskipPersistFailForTest = false;
+
   /// N-P3-10（v3.2.1 审计）：最近一次「恢复删除把某条挤出今日三件」的提示。
   String? _lastMitEvictionNote;
 
@@ -3122,15 +3132,34 @@ class TaskProvider extends ChangeNotifier {
   /// 「重试加载」看到成功，本轮重置却只存内存，与「重试当轮自愈落库」的
   /// 承诺不符。load 内调用改走 [_persistTasksOnly]，既不碰偏好也不受该闸
   /// 影响（该闸的语义是「拒绝用户发起的写入」，内部自愈不属于此列）。
+  ///
+  /// P2-1（v3.2.3 审计）：补「occurrence 级完成态晋升」。旧版本预打卡 /
+  /// 备份恢复 / 导入可带入 `doneDates` 含今天但 `status` 仍为 todo 的数据，
+  /// 当日重置只做「重复任务 done → todo」，没有任何反向晋升路径：今日页
+  /// `completedToday` 与晚简报按 `isTaskCompletedOn` 把它算作完成，而看板
+  /// 完成率、首页行勾选态仍读 `t.done`，同屏出现两套结果。现在重复任务当天
+  /// 是循环日且 [doneDates] 命中今天时，统一晋升为 done 并补 [completedAt]；
+  /// 非循环日不晋升（当天没有该 occurrence，避免把任务级完成态挂到空日子）。
   Future<bool> _resetDailyIfNeeded({bool tasksOnly = false}) async {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
+    final todayKey = _ymd(today);
     var dailyDirty = false;
     for (var i = 0; i < _tasks.length; i++) {
       final t = _tasks[i];
-      if (t.isRepeating &&
-          t.status == TaskStatus.done &&
-          t.repeatsOn(today)) {
+      if (!t.isRepeating || !t.repeatsOn(today)) continue;
+      if (t.doneDates.contains(todayKey)) {
+        // P2-1：完成日口径优先于任务级状态——即使 completedAt 是昨天，
+        // doneDates 命中今天也说明今天这一 occurrence 已被勾掉。
+        final c = t.completedAt;
+        if (t.status != TaskStatus.done ||
+            c == null || DateTime(c.year, c.month, c.day) != today) {
+          _tasks[i] = t.copyWith(status: TaskStatus.done, completedAt: now);
+          dailyDirty = true;
+        }
+        continue;
+      }
+      if (t.status == TaskStatus.done) {
         final c = t.completedAt;
         if (c == null || DateTime(c.year, c.month, c.day).isBefore(today)) {
           _tasks[i] = t.copyWith(status: TaskStatus.todo, completedAt: null);
@@ -4522,6 +4551,10 @@ class TaskProvider extends ChangeNotifier {
       _scheduleRemindersFor(updated);
     }
     notifyListeners();
+    if (forceUnskipPersistFailForTest) {
+      forceUnskipPersistFailForTest = false;
+      return false;
+    }
     return _persist();
   }
 
@@ -4690,6 +4723,8 @@ class TaskProvider extends ChangeNotifier {
   /// - [noop]：同日改期（整体无操作，P3-3，v2.9.1 审计）；
   /// - [missing]：源任务不存在。
   /// - [attachmentsDropped]：副本已建但附件实体复制失败，副本不带附件（P2-2）。
+  /// - [rollbackFailed]：副本写盘失败后的回滚链最终未能落盘（P3-5，v3.2.3）——
+  ///   内存中原日期已恢复，但库里可能仍为跳过，UI 必须如实提示「重启后检查」。
   ///
   /// P2-2（v3.0.7 审计）：随 [addTask] 一并异步化——落盘失败时副本回滚内存
   /// （[copyFailed]），调用方如实提示，不再把失败演成「预期行为」。
@@ -4713,7 +4748,8 @@ class TaskProvider extends ChangeNotifier {
         bool copyFailed,
         bool noop,
         bool missing,
-        bool attachmentsDropped
+        bool attachmentsDropped,
+        bool rollbackFailed
       })> rescheduleOnceOccurrence(
     String taskId,
     DateTime newDay, {
@@ -4721,7 +4757,7 @@ class TaskProvider extends ChangeNotifier {
   }) async {
     final src = byId(taskId);
     if (src == null) {
-      return (copy: null, coveredByLoop: false, copyFailed: false, noop: false, missing: true, attachmentsDropped: false);
+      return (copy: null, coveredByLoop: false, copyFailed: false, noop: false, missing: true, attachmentsDropped: false, rollbackFailed: false);
     }
     final orig = origDay ?? DateTime.now();
     final origDay0 = DateTime(orig.year, orig.month, orig.day);
@@ -4732,7 +4768,7 @@ class TaskProvider extends ChangeNotifier {
     // dueDate = 今天的一次性副本——同一天出现两条任务，且副本的提醒时刻（原重复的
     // repeatMinute）多半已过，静默不响。返回 noop 由调用方给出「无需改期」反馈。
     if (target.isAtSameMomentAs(origDay0)) {
-      return (copy: null, coveredByLoop: false, copyFailed: false, noop: true, missing: false, attachmentsDropped: false);
+      return (copy: null, coveredByLoop: false, copyFailed: false, noop: true, missing: false, attachmentsDropped: false, rollbackFailed: false);
     }
     // 1) 防撞（F-2）：目标日是循环日 → 仅 skip 本次，交由原循环覆盖。
     final coveredByLoop = src.repeatsOn(target);
@@ -4752,7 +4788,7 @@ class TaskProvider extends ChangeNotifier {
     if (coveredByLoop) {
       // P3-2（v3.0.8 审计）：coveredByLoop 必须如实带出（此前误回 none 常量、
       // 该位恒 false，UI 把「由原循环覆盖」误读成「已建副本」）。
-      return (copy: null, coveredByLoop: true, copyFailed: false, noop: false, missing: false, attachmentsDropped: false);
+      return (copy: null, coveredByLoop: true, copyFailed: false, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: false);
     }
     // 3) 创建一次性副本（repeat=none），dueDate 指向改期后的日期，其余沿用。
     // F-4：副本的提醒时刻必须优先取「该重复原本的提醒时刻」[Task.repeatMinute]，
@@ -4845,7 +4881,19 @@ class TaskProvider extends ChangeNotifier {
       // 交给 UI 说「请重试」，而界面上没有可点的重试；10 秒撤销消失后，用户只能
       // 去未来 30 天预览里找到「已跳过」并手动取消——原 occurrence 静默消失。
       // 回滚后世界回到操作前，重试不会叠加跳过；撤销横幅仍在时的 unskip 幂等。
-      if (!wasSkipped) await unskipOccurrence(taskId, day: origDay0);
+      var rollbackFailed = false;
+      if (!wasSkipped) {
+        // P3-5（v3.2.3 审计）：unskipOccurrence 返回 Future<bool>，旧实现直接丢弃。
+        // 副本失败常与数据库异常同源，unskip 写盘也可能失败：内存已恢复、库里
+        // 仍是跳过，重启后原日期再次消失。这里消费结果，并在下面无条件补一次
+        // 全量写自愈。
+        final unskipOk = await unskipOccurrence(taskId, day: origDay0);
+        if (!unskipOk) {
+          // 先留痕；是否对用户报险取决于下面的全量写能否自愈——全量替换会
+          // 覆盖 skipDates，成功时库与内存重新一致，无需让用户做无谓的重启检查。
+          AppLog.d('[TaskProvider] 回滚时取消跳过落盘失败，尝试全量写自愈');
+        }
+      }
       if (doneWasCleared) {
         _restoreOccurrenceCompletion(
           taskId,
@@ -4854,10 +4902,18 @@ class TaskProvider extends ChangeNotifier {
           completedAt: restoredCompletedAt,
           doneDates: restoredDoneDates,
         );
-        // skip / unskip 各自已落盘，完成态恢复必须再落一次盘才算真正回滚。
-        await _persist();
       }
-      return (copy: null, coveredByLoop: false, copyFailed: true, noop: false, missing: false, attachmentsDropped: false);
+      if (!wasSkipped || doneWasCleared) {
+        // 无论 unskip 单条写是否成功，都再做一次全量写：全量替换天然覆盖
+        // skipDates / status / completedAt / doneDates 三处，避免内存与库分叉。
+        if (forceRollbackPersistFailForTest) {
+          forceRollbackPersistFailForTest = false;
+          rollbackFailed = true;
+        } else if (!await _persist()) {
+          rollbackFailed = true;
+        }
+      }
+      return (copy: null, coveredByLoop: false, copyFailed: true, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: rollbackFailed);
     }
     var attachmentsDropped = false;
     if (src.attachments.isNotEmpty) {
@@ -4873,7 +4929,7 @@ class TaskProvider extends ChangeNotifier {
         attachmentsDropped = true;
       }
     }
-    return (copy: created, coveredByLoop: false, copyFailed: false, noop: false, missing: false, attachmentsDropped: attachmentsDropped);
+    return (copy: created, coveredByLoop: false, copyFailed: false, noop: false, missing: false, attachmentsDropped: attachmentsDropped, rollbackFailed: false);
   }
 
   int _idSeq = 8;

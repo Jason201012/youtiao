@@ -237,7 +237,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('确认批量编辑？'), findsOneWidget);
       expect(find.textContaining('将更新 2 项'), findsOneWidget);
-      expect(find.textContaining('2 条重复任务的日期不改动'), findsOneWidget);
+      // P3-3（v3.2.3 审计）：日期跳过现作为「无变化」的子集 / 独立补充说明，
+      // 旧断言编码的「；N 条重复任务的日期不改动」口径已被取消。
+      expect(find.textContaining('2 条重复任务的日期未改动'), findsOneWidget);
+      expect(find.textContaining('其它已选字段照常生效'), findsOneWidget);
       await tester.tap(find.descendant(
         of: find.byType(AlertDialog),
         matching: find.text('应用'),

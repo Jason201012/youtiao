@@ -166,9 +166,8 @@ class UpdateChecker {
   /// 将 Gitee 上的 update.json 反序列化为 [UpdateInfo]。
   /// 清单 schema 约定（与发版脚本 _publish_v266.py 对齐）：
   ///   version / apkUrl / apkSha256 / releaseNotes 为必填或可选；
-  ///   releaseUrl 缺省时兜底到 youtiao-releases-4（U3-3，v3.0.5 审计：注释
-  ///   与 202-203 行实现同步——v3.0.1 起 APK 仓已迁 releases-4，本注释此前
-  ///   仍写 releases-3，随下次触碰顺手修正）。
+  ///   releaseUrl 缺省时兜底到当前发布仓（[UpdatePolicy.currentReleaseUrlPrefix]，
+  ///   v3.2.3 起为 youtiao-releases-5；兜底只从白名单常量派生，不再硬编码分叉）。
   /// 解析失败（缺 version）返回 null。
   static UpdateInfo? parseManifest(Map<String, dynamic> data) {
     final version = _str(data['version']).trim();
@@ -180,10 +179,12 @@ class UpdateChecker {
     final rawTag = _str(data['tag']);
     final tag = UpdatePolicy.sanitizeTag(rawTag.isEmpty ? 'v$version' : rawTag);
     // P2-7 加固：apkUrl 仅信任 https（明文 http 视为被篡改/不安全，拒绝直链）。
+    // P1-1（v3.2.3 审计）：解析阶段就过发布仓白名单——旧实现只查 https，
+    // 换仓后非法直链要等用户点「立即更新」才在下载器里被拒，弹窗里给出
+    // 必然失败的路径。这里直接丢弃非法直链，UI 走「清单未提供可用下载地址」
+    // 并保留浏览器下载兜底。
     final rawUrl = _str(data['apkUrl']);
-    final apkUrl = (rawUrl.isNotEmpty &&
-            rawUrl.length <= UpdatePolicy.maxUrlChars &&
-            rawUrl.startsWith('https://'))
+    final apkUrl = rawUrl.isNotEmpty && UpdatePolicy.isAllowedApkUrl(rawUrl)
         ? rawUrl
         : null;
     // P2-7 加固：apkSha256 仅接受 64 位小写十六进制；形态非法则丢弃（不信任），
@@ -209,14 +210,12 @@ class UpdateChecker {
           ? null
           : UpdatePolicy.clampReleaseNotes(_str(data['releaseNotes'])),
       apkUrl: apkUrl,
-      // v2.7.8：APK 仓切到 youtiao-releases-3（releases-2 附件配额已满）。
       // 优先取清单里的 releaseUrl（服务端可随时换仓而无需改 App），兜底值仅用于
-      // 旧版清单缺少该键时——换仓时必须同步更新这里，否则「查看更新详情」会 404。
-      // P3-4（v3.0.4 审计）：兜底同步切 releases-4——v3.0.1 起 APK 仓已迁
-      // youtiao-releases-4（releases-3 附件配额满，只读保留），apkUrl 白名单
-      // （update_policy）已收口 releases-4，兜底 releaseUrl 与之保持一致。
-      releaseUrl: releaseUrl ??
-          'https://gitee.com/jason1012/youtiao-releases-4/releases/tag/$tag',
+      // 旧版清单缺少该键时。
+      // P1-1（v3.2.3 审计）：兜底改由 UpdatePolicy.currentReleaseUrlPrefix 派生，
+      // 与白名单同源；旧实现硬编码 releases-4，清单迁 -5 后「浏览器下载」把用户
+      // 带回旧仓 404 页。换仓只需改 UpdatePolicy 一处。
+      releaseUrl: releaseUrl ?? UpdatePolicy.currentReleaseTagUrl(tag),
       apkSha256: apkSha256,
     );
   }

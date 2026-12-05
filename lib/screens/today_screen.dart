@@ -90,7 +90,7 @@ class TodayScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 12),
                   // 今日核心 2×2
-                  ReviewSection(child: _CoreGrid(today: today, accent: accent)),
+                  ReviewSection(child: TodayCoreGrid(today: today, accent: accent)),
                   const SizedBox(height: 12),
                   // 今日待办（可勾选）
                   ReviewSection(
@@ -146,10 +146,12 @@ class TodayScreen extends StatelessWidget {
 }
 
 /// 今日核心 2×2：今日待办 / 今日已完成 / 今日专注(分) / 习惯打卡。
-class _CoreGrid extends StatelessWidget {
+/// U-2（v3.2.3 审计）：公开以便用 320dp / textScale 1.3 的 widget 用例钉死
+/// 窄屏布局（此前是私有类，只能靠整页泵测，覆盖不到核心格子）。
+class TodayCoreGrid extends StatelessWidget {
   final TodayAggregate today;
   final Color accent;
-  const _CoreGrid({required this.today, required this.accent});
+  const TodayCoreGrid({required this.today, required this.accent});
 
   @override
   Widget build(BuildContext context) {
@@ -164,7 +166,10 @@ class _CoreGrid extends StatelessWidget {
       _Item(value: '${today.pendingTasks.length}', label: '今日待办'),
       // U-2（v3.2.2 审计）：完成日口径会把「提前完成未来任务」也算进来，与
       // 「今日待办」不再满足加法关系，直接标注来源，避免用户以为两个数算错。
-      _Item(value: '${today.completedToday}', label: '今日已完成（含提前完成）'),
+      // U-2 / U-3（v3.2.3 审计）：长标签「今日已完成（含提前完成）」在 320dp
+      // 格子里必换行；且「含提前完成」会被理解成所有提前完成，实际只统计
+      // 完成日 = 今天的任务。标签收短为「今日完成」，口径移入格外说明行。
+      _Item(value: '${today.completedToday}', label: '今日完成'),
       _Item(value: '${today.focusMinutes}', label: '今日专注(分)'),
       _Item(value: habitValue, label: '习惯打卡'),
     ];
@@ -173,11 +178,14 @@ class _CoreGrid extends StatelessWidget {
       children: [
         Text('今日核心',
             style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-        // U-3（v3.2.2 审计）：todoCount 此前在 lib/ 内零消费，只剩测试在断言。
-        // 这里恢复它的展示位：事件口径的「今日事务总数」= 待办 + 当日已办，
-        // 与下方「今日已完成（含提前完成）」是两套口径，不再让人误读为死字段。
+        // U-3（v3.2.2 / v3.2.3 审计）：todoCount 此前在 lib/ 内零消费，只剩测试
+        // 在断言。这里恢复展示位并点明两套口径：事件口径「今日事务」= 待办 +
+        // 当日已办；完成数按勾选日统计，只含「今天勾选的未来任务」，不包括
+        // 昨天提前勾选、今天到期的任务。
         Text('今日事务 ${today.todoCount} 项（待办 + 当日已办）',
             style: TextStyle(fontSize: 12, color: ext.meta)),
+        Text('完成数按勾选日统计（含今日提前勾选）',
+            style: TextStyle(fontSize: 11, color: ext.meta)),
         const SizedBox(height: 12),
         GridView.count(
           crossAxisCount: 2,
@@ -185,7 +193,9 @@ class _CoreGrid extends StatelessWidget {
           physics: const NeverScrollableScrollPhysics(),
           mainAxisSpacing: 12,
           crossAxisSpacing: 12,
-          childAspectRatio: 2.2,
+          // U-2（v3.2.3 审计）：2.2 在 320dp 下每格仅约 63px 高，大字体时
+          // 数值 + 标签两行逼近 / 超过内区；放宽到 2.0 留出约 69px。
+          childAspectRatio: 2.0,
           children: [
             for (final it in items)
               Container(
@@ -194,21 +204,31 @@ class _CoreGrid extends StatelessWidget {
                   color: ext.track.withOpacity(0.35),
                   borderRadius: BorderRadius.circular(AppColors.chipRadius),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      it.value,
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                        color: accent,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        it.value,
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: accent,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(it.label, style: TextStyle(fontSize: 12, color: ext.meta)),
-                  ],
+                      const SizedBox(height: 2),
+                      Text(
+                        it.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: ext.meta),
+                      ),
+                    ],
+                  ),
                 ),
               ),
           ],
