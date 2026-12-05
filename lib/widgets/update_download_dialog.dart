@@ -21,6 +21,12 @@ import 'package:todolist/state/app_lock_provider.dart';
 ///   + 200MB 体积熔断 + 失败即清理半成品；
 /// - 底部「浏览器下载」外跳前，releaseUrl 必须过 [UpdatePolicy.isAllowedReleaseUrl]。
 class UpdateDownloadDialog {
+  /// P3-E（v3.2.4 审计）：「清单无可用下载地址」是**下载前**的前置状态，
+  /// 不是「下载或安装失败」。独立文案供弹窗与入口按钮共用，避免再次分叉。
+  static const String noApkUrlMessage =
+      '更新清单未提供可用的应用内下载地址（发布仓调整或安全策略拒绝）';
+  static const String noApkUrlDetail = '本次未发起下载；可前往发布页手动下载安装包。';
+
   static Future<void> show(BuildContext context, UpdateInfo info) async {
     if (!context.mounted) return;
     await showDialog<void>(
@@ -28,6 +34,37 @@ class UpdateDownloadDialog {
       barrierDismissible: false,
       builder: (ctx) => _DownloadBody(info: info),
     );
+  }
+
+  /// P3-E（v3.2.4 审计）：浏览器下载兜底的**唯一实现**。
+  ///
+  /// 旧实现只在下载失败弹窗里有一份私有 `_openReleasePage`，入口弹层在
+  /// `apkUrl == null` 时仍可点「立即更新」走进必然失败的下载弹窗。现在
+  /// 入口与失败弹窗共用本方法，外跳前同样过 [UpdatePolicy.isAllowedReleaseUrl]。
+  static Future<void> openReleasePage(BuildContext context, UpdateInfo info) async {
+    final url = info.releaseUrl;
+    if (url == null || !UpdatePolicy.isAllowedReleaseUrl(url)) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('下载页地址异常，已阻止跳转')),
+      );
+      return;
+    }
+    final uri = Uri.parse(url);
+    // U-1：外链返回时豁免一次应用锁重新上锁。
+    // N-P3-8（v3.2.1 审计）：失败（无浏览器 / 抛异常）时立即清标记，
+    // 不再让残留豁免给下一次真正的切出返回开门。
+    final started = await AppLockProvider.launchWithExemption(() async {
+      if (!await canLaunchUrl(uri)) return false;
+      // N2-P3-6（v3.2.2 审计）：如实透传 launchUrl 返回值——false 表示有
+      // 可处理 Activity 但仍未拉起，不能留下 90 秒免验证窗口。
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
+    });
+    if (!started && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('没有可打开下载页的应用，请稍后重试')),
+      );
+    }
   }
 }
 
@@ -45,6 +82,8 @@ class _DownloadBodyState extends State<_DownloadBody> {
   bool _done = false;
   bool _cancelled = false;
   String? _error;
+  // P3-E（v3.2.4 审计）：清单没有合法 apkUrl 时走独立前置状态，不冒充下载失败。
+  bool _noUrl = false;
   UpdateDownloader? _downloader;
   File? _apkFile;
 
@@ -80,7 +119,10 @@ class _DownloadBodyState extends State<_DownloadBody> {
   Future<void> _start() async {
     final url = widget.info.apkUrl;
     if (url == null) {
-      setState(() => _error = '更新清单未提供可用的下载地址');
+      // P3-E（v3.2.4 审计）：解析期已因白名单 / 安全策略丢弃直链，根本没有
+      // 发起下载；旧实现塞进 _error 后统一渲染成「下载或安装失败」，且主按钮
+      // 仍可点，用户以为是网络问题。改为前置状态，标题 / 正文 / 按钮各表其事。
+      setState(() => _noUrl = true);
       return;
     }
     try {
@@ -173,33 +215,10 @@ class _DownloadBodyState extends State<_DownloadBody> {
     }
   }
 
-  /// L-04：外跳前校验下载地址。清单里的 releaseUrl 属于不可信输入，
-  /// 不校验就可能把用户引到钓鱼页（更新弹窗是高信任场景，用户不会怀疑其中链接）。
-  Future<void> _openReleasePage() async {
-    final url = widget.info.releaseUrl;
-    if (url == null || !UpdatePolicy.isAllowedReleaseUrl(url)) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('下载页地址异常，已阻止跳转')),
-      );
-      return;
-    }
-    final uri = Uri.parse(url);
-    // U-1：外链返回时豁免一次应用锁重新上锁。
-    // N-P3-8（v3.2.1 审计）：失败（无浏览器 / 抛异常）时立即清标记，
-    // 不再让残留豁免给下一次真正的切出返回开门。
-    final started = await AppLockProvider.launchWithExemption(() async {
-      if (!await canLaunchUrl(uri)) return false;
-      // N2-P3-6（v3.2.2 审计）：如实透传 launchUrl 返回值——false 表示有
-      // 可处理 Activity 但仍未拉起，不能留下 90 秒免验证窗口。
-      return await launchUrl(uri, mode: LaunchMode.externalApplication);
-    });
-    if (!started && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('没有可打开下载页的应用，请稍后重试')),
-      );
-    }
-  }
+  /// L-04 / P3-E：外跳统一委托给 [UpdateDownloadDialog.openReleasePage]，
+  /// 保证「入口弹层」与「下载失败弹层」的浏览器兜底同一套白名单与失败处理。
+  Future<void> _openReleasePage() =>
+      UpdateDownloadDialog.openReleasePage(context, widget.info);
 
   @override
   Widget build(BuildContext context) {
@@ -209,7 +228,7 @@ class _DownloadBodyState extends State<_DownloadBody> {
         children: [
           const Icon(Symbols.system_update_alt, size: 22),
           const SizedBox(width: 8),
-          const Expanded(child: Text('更新中')),
+          Expanded(child: Text(_noUrl ? '无法应用内更新' : '更新中')),
         ],
       ),
       content: SizedBox(
@@ -218,7 +237,18 @@ class _DownloadBodyState extends State<_DownloadBody> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (_error == null) ...[
+            if (_noUrl) ...[
+              // P3-E（v3.2.4 审计）：前置状态独立呈现——没有下载、没有安装，
+              // 也不是网络错误，不能显示「下载或安装失败」。
+              Icon(Icons.open_in_browser,
+                  size: 36, color: theme.colorScheme.primary),
+              const SizedBox(height: 8),
+              Text(UpdateDownloadDialog.noApkUrlMessage,
+                  style: theme.textTheme.bodyMedium),
+              const SizedBox(height: 6),
+              Text(UpdateDownloadDialog.noApkUrlDetail,
+                  style: theme.textTheme.bodySmall),
+            ] else if (_error == null) ...[
               LinearProgressIndicator(value: _progress > 0 ? _progress : null),
               const SizedBox(height: 12),
               Text(_status, style: theme.textTheme.bodySmall),
@@ -238,7 +268,19 @@ class _DownloadBodyState extends State<_DownloadBody> {
         ),
       ),
       actions: [
-        if (_error != null) ...[
+        if (_noUrl) ...[
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              await _openReleasePage();
+              if (mounted) Navigator.pop(context);
+            },
+            child: const Text('浏览器下载'),
+          ),
+        ] else if (_error != null) ...[
           TextButton(
             onPressed: () => Navigator.pop(context),
             child: const Text('关闭'),

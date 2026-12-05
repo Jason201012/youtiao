@@ -156,6 +156,9 @@ class TodayCoreGrid extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ext = appColors(context);
+    // U-A（v3.2.4 审计）：大字体时让格子随 textScale 增高，而不是缩小文字。
+    final rawScale = MediaQuery.of(context).textScaler.scale(1);
+    final textScale = rawScale > 1 ? rawScale : 1.0;
     final habitValue = today.habitExpected == 0
         ? '0'
         : '${today.habitDone}/${today.habitExpected}';
@@ -195,7 +198,9 @@ class TodayCoreGrid extends StatelessWidget {
           crossAxisSpacing: 12,
           // U-2（v3.2.3 审计）：2.2 在 320dp 下每格仅约 63px 高，大字体时
           // 数值 + 标签两行逼近 / 超过内区；放宽到 2.0 留出约 69px。
-          childAspectRatio: 2.0,
+          // U-A（v3.2.4 审计）：2.0 的固定格子 + FittedBox 同样会缩回大字体；
+          // 按 textScale 等比降低 aspect（格子变高），默认 scale 下仍是 2.0。
+          childAspectRatio: 2.0 / textScale,
           children: [
             for (final it in items)
               Container(
@@ -204,31 +209,29 @@ class TodayCoreGrid extends StatelessWidget {
                   color: ext.track.withOpacity(0.35),
                   borderRadius: BorderRadius.circular(AppColors.chipRadius),
                 ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        it.value,
-                        maxLines: 1,
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: accent,
-                        ),
+                // U-A：去掉 FittedBox——大字体时由上面的 childAspectRatio
+                // 让格子变高，文字按用户设定的 scale 原样渲染。
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      it.value,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: accent,
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        it.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, color: ext.meta),
-                      ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      it.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: ext.meta),
+                    ),
+                  ],
                 ),
               ),
           ],

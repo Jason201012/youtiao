@@ -11,6 +11,9 @@ class UpdateDialog {
 
     final notes = (info.releaseNotes ?? '').trim();
     final displayNotes = notes.length > 600 ? '${notes.substring(0, 600)}…' : notes;
+    // P3-E（v3.2.4 审计）：解析期已丢弃非法 / 缺失 apkUrl 时，不再提供
+    // 必然失败的「立即更新」；主按钮直接切换为安全的浏览器下载兜底。
+    final noApkUrl = info.apkUrl == null || info.apkUrl!.trim().isEmpty;
 
     await showDialog<void>(
       context: context,
@@ -57,10 +60,15 @@ class UpdateDialog {
           FilledButton(
             onPressed: () {
               Navigator.pop(ctx);
+              // P3-E：无可用直链时直接走浏览器兜底，不进入必然失败的下载弹窗。
+              if (noApkUrl) {
+                UpdateDownloadDialog.openReleasePage(context, info);
+                return;
+              }
               // 应用内下载并安装，不再跳转到浏览器。
               UpdateDownloadDialog.show(context, info);
             },
-            child: const Text('立即更新'),
+            child: Text(noApkUrl ? '浏览器下载' : '立即更新'),
           ),
         ],
       ),

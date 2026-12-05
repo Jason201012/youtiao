@@ -783,7 +783,8 @@ class TaskDetailScreen extends StatelessWidget {
                                       ? '无需改期（目标日就是原日）'
                                       : r.copyFailed
                                           ? rescheduleCopyFailedMessage(
-                                              rollbackFailed: r.rollbackFailed)
+                                              rollbackFailed: r.rollbackFailed,
+                                              unskipSaved: r.unskipSaved)
                                           : r.coveredByLoop
                                               ? '已跳过今天这一次：$dayLabel 本身是循环日，由原循环覆盖，未新建副本'
                                               : '已改期至 $dayLabel（已新建一次性副本）';

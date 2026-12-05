@@ -6,7 +6,7 @@
 
 开源协议 **[MIT](LICENSE)**
 
-> ⬇️ **最新安装包请到专用仓库下载**：本仓库已停止上传 APK（Gitee 附件配额按仓 1 GB）。发布仓依次承接：≤v2.4.0 在 **[youtiao-releases](https://gitee.com/jason1012/youtiao-releases/releases)**，v2.4.1~v2.7.7 在 **[youtiao-releases-2](https://gitee.com/jason1012/youtiao-releases-2/releases)**，v2.7.8~v3.0.0 在 **[youtiao-releases-3](https://gitee.com/jason1012/youtiao-releases-3/releases)**（已满，只读保留），**v3.0.1 起在 [youtiao-releases-4](https://gitee.com/jason1012/youtiao-releases-4/releases)**。点此直达**全部发行版列表（最新）** 👉 <https://gitee.com/jason1012/youtiao-releases-4/releases>
+> ⬇️ **最新安装包请到专用仓库下载**：本仓库已停止上传 APK（Gitee 附件配额按仓 1 GB）。发布仓依次承接：≤v2.4.0 在 **[youtiao-releases](https://gitee.com/jason1012/youtiao-releases/releases)**，v2.4.1~v2.7.7 在 **[youtiao-releases-2](https://gitee.com/jason1012/youtiao-releases-2/releases)**，v2.7.8~v3.0.0 在 **[youtiao-releases-3](https://gitee.com/jason1012/youtiao-releases-3/releases)**（已满，只读保留），v3.0.1~v3.2.2 在 **[youtiao-releases-4](https://gitee.com/jason1012/youtiao-releases-4/releases)**（已满，只读保留），**v3.2.3 起在 [youtiao-releases-5](https://gitee.com/jason1012/youtiao-releases-5/releases)**（当前）。点此直达**全部发行版列表（最新）** 👉 <https://gitee.com/jason1012/youtiao-releases-5/releases>（U-B，v3.2.4 审计：顶部横幅与文末分仓表同步，避免第一眼下载入口落到旧仓）
 
 ## ✨ 功能特性
 

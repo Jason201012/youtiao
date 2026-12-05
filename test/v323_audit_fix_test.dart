@@ -8,6 +8,7 @@ import 'package:shared_preferences_platform_interface/shared_preferences_platfor
 import 'package:todolist/models/focus_session.dart';
 import 'package:todolist/models/habit.dart';
 import 'package:todolist/models/task.dart';
+import 'package:todolist/models/task_event.dart';
 import 'package:todolist/models/today.dart';
 import 'package:todolist/screens/today_screen.dart';
 import 'package:todolist/services/local_database.dart';
@@ -91,17 +92,19 @@ void main() {
 
   // ── P1-1 更新分发链 ──────────────────────────────────────────────
   group('P1-1 更新白名单 / 兜底', () {
-    test('releases-5 的 apkUrl / releaseUrl 放行，releases-6 仍拒绝', () {
+    test('releases-5 与未来仓的 apkUrl / releaseUrl 放行（P1-A 口径）', () {
       const apk5 =
           'https://gitee.com/jason1012/youtiao-releases-5/releases/download/v3.2.3/app.apk';
       const rel5 =
           'https://gitee.com/jason1012/youtiao-releases-5/releases/tag/v3.2.3';
       expect(UpdatePolicy.isAllowedApkUrl(apk5), isTrue);
       expect(UpdatePolicy.isAllowedReleaseUrl(rel5), isTrue);
+      // P1-A（v3.2.4 审计）：旧断言「releases-6 必须拒绝」与新签名信任模型冲突，
+      // 已改为作者账号下的模式白名单；非作者仓 / 非 download 路径仍拒绝。
       expect(
           UpdatePolicy.isAllowedApkUrl(
               'https://gitee.com/jason1012/youtiao-releases-6/releases/download/v1.0.0/a.apk'),
-          isFalse);
+          isTrue);
     });
 
     test('parseManifest 解析阶段丢弃非白名单 apkUrl（不必等下载器失败）', () {
@@ -165,7 +168,7 @@ void main() {
       expect(agg.completedToday, greaterThanOrEqualTo(1));
     });
 
-    test('doneDates 命中今天但今天不是循环日 → 不晋升（无 occurrence）', () async {
+    test('doneDates 命中今天但今天不是循环日 → 仍晋升（P3-B 四口径一致）', () async {
       final now = DateTime.now();
       final today = DateTime(now.year, now.month, now.day);
       final otherWeekday = today.weekday % 7 + 1;
@@ -178,7 +181,13 @@ void main() {
             doneDates: [Task.ymdKey(today)]),
       ]);
       await p.checkDailyReset();
-      expect(p.byId('w')!.done, isFalse);
+      // P3-B（v3.2.4 审计）：旧断言「不晋升」编码了缺陷行为——完成日统计
+      // 与 isTaskCompletedOn 都记完成，首页行勾选态却未勾选。
+      expect(p.byId('w')!.done, isTrue);
+      expect(isTaskCompletedOn(p.byId('w')!, today), isTrue);
+      expect(p.todayCompleted, greaterThanOrEqualTo(1));
+      // 看板完成率分子 / 分母同域：非今日事件不进分子，属刻意口径而非分叉。
+      expect(p.todayEventsCompleted, 0);
     });
 
     test('晋升后落库：重新读库仍是 done', () async {

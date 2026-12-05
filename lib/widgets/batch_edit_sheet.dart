@@ -78,6 +78,11 @@ class BatchEditSheet {
   /// 返回 `(将更新, 完全无变化, 日期跳过的重复任务, 无截止被跳过,
   /// 日期跳过且完全无变化)`。第五项是 P3-3 新增：把「日期跳过」作为
   /// 「无变化」的子集表达，避免同一条重复任务在确认文案里被说两次。
+  ///
+  /// P2-A（v3.2.4 审计）：第四项不再藏在 `changed == false` 分支里——
+  /// 「无截止 + 明天 + 高优先级」的任务会因优先级被计入「将更新」，旧实现
+  /// 却漏报「日期未设置」，直接造成文案与事实相反。现在只要日期维度生效且
+  /// 任务无截止，就无论其它字段是否变化一律计数。
   /// 判据与 [TaskProvider.batchUpdateAs] 共用 [TaskProvider.batchTransformChanged]，
   /// 因此确认弹窗的「将更新 N 项」与实际落库结果严格一致。
   static (int, int, int, int, int) previewChanges(
@@ -91,14 +96,15 @@ class BatchEditSheet {
     for (final t in targets) {
       final next = transform(t);
       final changed = TaskProvider.batchTransformChanged(t, next);
+      // P2-A（v3.2.4 审计）：无截止计数与「本次是否因其它字段变化」正交。
+      // 重复任务的日期跳过已有独立口径，这里只统计非重复任务的「无截止」。
+      if (dateChanging && !t.isRepeating && t.dueDate == null) {
+        noDueSkipped++;
+      }
       if (changed) {
         willUpdate++;
-      } else {
-        if (dateChanging && !t.isRepeating && t.dueDate == null) {
-          // 重复任务的日期跳过已有独立口径，这里只统计非重复任务的「无截止」。
-          noDueSkipped++;
-        }
-        if (dateChanging && t.isRepeating) dateSkippedUnchanged++;
+      } else if (dateChanging && t.isRepeating) {
+        dateSkippedUnchanged++;
       }
     }
     final dateSkipped = dateChanging
@@ -117,14 +123,24 @@ class BatchEditSheet {
   ///
   /// 旧实现只有「已是目标状态」一句，对「全为重复任务」「全无截止任务」都不成立；
   /// 反过来「全是重复任务」的一句又把「没选日期却也什么都没选」误说成重复任务问题。
+  ///
+  /// P3-A（v3.2.4 审计）：`clear` 也是一种日期维度选择（不适用「改期」的
+  /// dateChanging 口径）。全无日期时零变更的真实原因是「已经清空」，旧实现
+  /// 因 `dateChanging == false` 误报「未选择任何要修改的维度」，直接否定用户操作。
   static String noChangeReason({
     required int total,
     required bool dateChanging,
     required bool otherDims,
     required int dateSkipped,
     required int noDueSkipped,
+    bool clearSelected = false,
   }) {
-    if (!dateChanging && !otherDims) return '未选择任何要修改的维度';
+    if (!dateChanging && !clearSelected && !otherDims) {
+      return '未选择任何要修改的维度';
+    }
+    if (clearSelected && !otherDims && total > 0) {
+      return '$total 条均已无截止日期与开始时间，无需清除';
+    }
     if (dateChanging && !otherDims && total > 0 && dateSkipped == total) {
       return '$total 条均为重复任务，日期改动请在详情页使用「仅此一次改期」';
     }
@@ -143,6 +159,9 @@ class BatchEditSheet {
   ///
   /// 「日期跳过」只在属于 [unchanged] 时作为子集说明；确有通过其它字段被更新的
   /// 重复任务时，才单独列一行，并且仅在 [otherDims] 为真时说「其它字段照常生效」。
+  ///
+  /// P2-A（v3.2.4 审计）：无截止提示不再锁死在 `unchanged > 0` 分支——
+  /// 「无截止 + 改优先级」时全部任务都会被更新，但日期仍未设置，必须提示。
   static String confirmationMessage({
     required int count,
     required int willUpdate,
@@ -164,6 +183,9 @@ class BatchEditSheet {
       }
       b.write('，无变化 $unchanged 项');
       if (reasons.isNotEmpty) b.write('（其中 ${reasons.join('；')}）');
+    } else if (noDueSkipped > 0) {
+      // P2-A：无变化为 0 时也要说清「日期没设」——用户选了「明天」却只改了优先级。
+      b.write('；$noDueSkipped 条无截止日期，未设置日期');
     }
     final updatedWithDateSkipped = dateSkipped - dateSkippedUnchanged;
     if (updatedWithDateSkipped > 0) {
@@ -349,6 +371,7 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
             otherDims: otherDims,
             dateSkipped: dateSkipped,
             noDueSkipped: noDueSkipped,
+            clearSelected: _due == BatchDueMode.clear,
           ),
         ),
       );

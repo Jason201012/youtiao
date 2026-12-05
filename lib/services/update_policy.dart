@@ -69,6 +69,13 @@ class UpdatePolicy {
   /// P1-1（v3.2.3 审计）：Gitee releases-4 配额满后 v3.2.3 清单已迁 releases-5，
   /// 但本白名单与 [UpdateChecker.parseManifest] 的兜底仍停在 -4，旧版本用户
   /// 应用内下载与浏览器兜底双双失效。此处补齐 -5；历史仓保留仅供旧清单解析。
+  ///
+  /// P1-A（v3.2.4 审计）：枚举式白名单存在**分发死锁**——新仓必须等客户端先
+  /// 升级才能被接受，而客户端升级恰恰只能从新仓下载。清单已强制 ECDSA 签名
+  /// （唯一来源可信锚，见 [requiresMandatorySignature]），因此这里改由
+  /// [isAllowedApkUrl] 按「gitee.com + 作者账号 + 固定发布仓命名 + releases/download
+  /// 路径形态」做模式校验；本列表保留为历史精确前缀（兼容旧清单与测试），
+  /// 不再是「未来换仓必须手改」的唯一门槛。
   static const List<String> apkUrlPrefixes = <String>[
     'https://gitee.com/jason1012/youtiao/releases/download/',
     'https://gitee.com/jason1012/youtiao-releases/releases/download/',
@@ -90,6 +97,18 @@ class UpdatePolicy {
     // P1-1（v3.2.3 审计）：当前发布仓，-4 配额满后承接 v3.2.3 及后续版本。
     currentReleaseUrlPrefix,
   ];
+
+  /// P1-A（v3.2.4 审计）：作者 Gitee 账号与发布仓命名形态。
+  ///
+  /// 仍锚定 `owner = jason1012` 与 `youtiao(-releases(-N)?)?` 仓名——只放宽
+  /// 「仓序号」这一会随配额调整而变化的维度，不放宽 owner / host / 路径结构。
+  /// 他人账号下的同名仓、作者账号下的非发布仓、非 releases/download 路径均拒绝。
+  static const String _authorGiteeOwner = 'jason1012';
+  static final RegExp _releaseRepoRe =
+      RegExp(r'^youtiao(?:-releases(?:-[0-9]{1,3})?)?$');
+
+  /// tag / 文件名段的通行字符（与 [sanitizeTag] 同源，禁止路径穿越与查询串）。
+  static final RegExp _pathSegmentRe = RegExp(r'^[A-Za-z0-9._+\-]+$');
 
   /// 生成当前发布仓的 tag 页兜底 URL（tag 先过净化，防路径穿越 / 注入）。
   static String currentReleaseTagUrl(String tag) =>
@@ -166,11 +185,39 @@ class UpdatePolicy {
   }
 
   /// APK 直链（首跳）是否允许：在主机白名单之上，额外要求落在作者发布仓的
-  /// `releases/download/` 路径前缀下（L-02）。
+  /// `releases/download/` 路径下（L-02）。
+  ///
+  /// P1-A（v3.2.4 审计）：旧实现只认 [apkUrlPrefixes] 的精确前缀，换仓后
+  /// 「客户端先升级才能接受新仓、升级又只能从新仓下载」形成死锁。改为模式校验：
+  /// 历史仓仍走精确前缀（零回归），未来仓按 `owner / 发布仓名 / releases / download
+  /// / tag / xxx.apk` 六段结构判定；签名校验在 [UpdateChecker.check] 之前已完成，
+  /// 故放宽的只有「仓序号」这一配额驱动的维度，owner / host / 路径结构仍锁定。
   static bool isAllowedApkUrl(String url) {
     if (!_isHttpsAllowedHost(url)) return false;
-    return apkUrlPrefixes.any(url.startsWith);
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.pathSegments.isEmpty) return false;
+    // P1-A：历史精确前缀此前只比 startsWith，把 `.../releases/download/v1/a.txt`
+    // 也当成合法 APK 直链。无论走前缀还是模式分支，都要求末段是 .apk。
+    if (!uri.pathSegments.last.toLowerCase().endsWith('.apk')) return false;
+    if (apkUrlPrefixes.any(url.startsWith)) return true;
+    if (uri.host != 'gitee.com') return false;
+    final seg = uri.pathSegments;
+    if (seg.length != 6 || !_isAuthorReleaseRepo(seg)) return false;
+    if (seg[2] != 'releases' || seg[3] != 'download') return false;
+    if (seg[4].isEmpty || seg[4].length > 64 || !_pathSegmentRe.hasMatch(seg[4])) {
+      return false;
+    }
+    final file = seg[5];
+    return file.isNotEmpty &&
+        file.length <= 128 &&
+        file.toLowerCase().endsWith('.apk');
   }
+
+  /// 路径前两段必须是作者账号 + 发布仓命名形态。
+  static bool _isAuthorReleaseRepo(List<String> seg) =>
+      seg.length >= 2 &&
+      seg[0] == _authorGiteeOwner &&
+      _releaseRepoRe.hasMatch(seg[1]);
 
   /// 重定向目标是否允许（L-02 / F-14）。
   ///
@@ -213,9 +260,24 @@ class UpdatePolicy {
   }
 
   /// 发行版页面是否允许外跳（L-04）。
+  ///
+  /// P1-A（v3.2.4 审计）：与 [isAllowedApkUrl] 同步放宽仓序号；仍只允许
+  /// `gitee.com/jason1012/<发布仓>/releases` 与 `.../releases/tag/<tag>` 两种形态，
+  /// 防止投毒清单把「浏览器下载」变成钓鱼外跳。
   static bool isAllowedReleaseUrl(String url) {
     if (!_isHttpsAllowedHost(url)) return false;
-    return releaseUrlPrefixes.any(url.startsWith);
+    if (releaseUrlPrefixes.any(url.startsWith)) return true;
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host != 'gitee.com') return false;
+    final seg = uri.pathSegments;
+    if (!_isAuthorReleaseRepo(seg)) return false;
+    if (seg.length == 3) return seg[2] == 'releases';
+    return seg.length == 5 &&
+        seg[2] == 'releases' &&
+        seg[3] == 'tag' &&
+        seg[4].isNotEmpty &&
+        seg[4].length <= 64 &&
+        _pathSegmentRe.hasMatch(seg[4]);
   }
 
   /// 更新说明截断（L-13）：超长直接截断到 [maxReleaseNotesChars]。

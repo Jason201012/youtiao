@@ -120,7 +120,7 @@ void main() {
             '否则被静默丢弃、「浏览器下载」兜底回落旧仓');
   });
 
-  test('P1-1：releases-4 / -5 前缀放行，其余仓 / 非作者仓 / 非白名单主机仍拒绝', () {
+  test('P1-1/P1-A：releases-4 / -5 / 未来仓放行，非作者仓 / 非发布路径仍拒绝', () {
     const apk4 =
         'https://gitee.com/jason1012/youtiao-releases-4/releases/download/v3.0.1/app-release-3.0.1-arm64.apk';
     const rel4 =
@@ -134,11 +134,13 @@ void main() {
     expect(UpdatePolicy.isAllowedApkUrl(apk5), isTrue,
         reason: 'v3.2.3 清单已迁 releases-5，旧断言「-5 必须拒绝」已过期');
     expect(UpdatePolicy.isAllowedReleaseUrl(rel5), isTrue);
-    // 未来换仓（-6）必须显式加白名单，不能靠宽松匹配放行。
+    // P1-A（v3.2.4 审计）：旧断言「releases-6 必须拒绝」已过期——枚举白名单
+    // 造成「新仓需客户端先升级」的分发死锁。清单已强制签名，现按作者账号 +
+    // 发布仓命名 + releases/download 路径形态放行未来仓。
     expect(
         UpdatePolicy.isAllowedApkUrl(
             'https://gitee.com/jason1012/youtiao-releases-6/releases/download/v1.0.0/a.apk'),
-        isFalse);
+        isTrue);
     // 前缀校验锚定 owner + repo + 路径：他人同名仓 / 非白名单主机不放行。
     expect(
         UpdatePolicy.isAllowedApkUrl(

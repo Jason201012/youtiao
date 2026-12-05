@@ -26,9 +26,21 @@ import 'package:todolist/widgets/sheet_message.dart'; // P2-8：弹层内消息�
 /// addTask 失败时会撤销本次跳过并恢复完成态——原日期保持不变，目标日也没有副本；
 /// 且 `<目标日>` 本来就不是被跳过的原日期。两处调用点（occurrence 弹层 / 任务详情）
 /// 共用本函数，避免再次出现「一处改了另一处没改」。
-String rescheduleCopyFailedMessage({required bool rollbackFailed}) => rollbackFailed
-    ? '本次改期未生效（副本写入失败）；原日期可能仍为跳过，建议重启后检查'
-    : '本次改期未生效（原日期保持不变），副本写入失败，请重试';
+String rescheduleCopyFailedMessage({
+  required bool rollbackFailed,
+  // 默认值保持旧调用方语义：只拿到 rollbackFailed 时按最坏情况提示。
+  bool unskipSaved = false,
+}) {
+  if (!rollbackFailed) {
+    return '本次改期未生效（原日期保持不变），副本写入失败，请重试';
+  }
+  // P3-D（v3.2.4 审计）：unskip 已落盘、仅全量写失败时，数据库里并没有
+  // 残留 skipDates——旧文案让用户重启检查一个不存在的状态，属误报。
+  if (unskipSaved) {
+    return '本次改期未生效（副本写入失败）；回滚数据写入异常，重启后请确认数据';
+  }
+  return '本次改期未生效（副本写入失败）；原日期可能仍为跳过，建议重启后检查';
+}
 
 class OccurrenceSheet {
   static Future<void> show(
@@ -184,7 +196,8 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
                 ? '无需改期（目标日就是原日）'
                 : r.copyFailed
                     ? rescheduleCopyFailedMessage(
-                        rollbackFailed: r.rollbackFailed)
+                        rollbackFailed: r.rollbackFailed,
+                        unskipSaved: r.unskipSaved)
                     : r.coveredByLoop
                         ? '已移到 $dayLabel（该日本就是循环日，由原循环覆盖，无需另建副本）'
                         : '已移到 $dayLabel（已新建一次性副本）';
