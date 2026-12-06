@@ -1,8 +1,8 @@
 {
-  "version": "3.2.5",
-  "apkUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/download/v3.2.5/app-release-3.2.5-arm64.apk",
-  "apkSha256": "4753d935182a8272282a286499e99e9436178253cc5a5954f64fe0a5a79d5d3a",
-  "releaseUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/tag/v3.2.5",
-  "releaseNotes": "v3.2.5（更新分发死锁解除 / 完成态口径收口 / 失败文案不再误报：P1×1 + P2×1 + P3×5 + U×2）\n\n本轮落地《有条功能与操作审计报告（v3.2.4）》的 P1×1 + P2×1 + P3×5 + U×2。零新增权限；无结构迁移，旧数据零迁移。\n\n① 换仓不再要求客户端先升级（P1-A）：发布仓白名单由枚举改为“作者账号 + 发布仓命名 + releases/download 路径”模式校验，清单仍强制 ECDSA 验签，来源可信锚不变；直链末段强制 .apk。注：存量 ≤v3.2.3 客户端的白名单不含当前发布仓，本次仍需手动下载；本版起再次换仓无需客户端先升级。\n② 无直链不再冒充下载失败（P3-E）：清单未提供可用下载地址时进入独立前置状态“无法应用内更新”，入口按钮直接切换为浏览器下载；浏览器兜底收敛为唯一实现。\n③ 无截止计数正交化（P2-A）：只要选了日期且任务无截止就计数，确认弹窗与成功横幅都提示“N 条无截止日期，未设置日期”，不再出现“文案说改了日期、实际只改了优先级”。\n④ 清除零变更文案（P3-A）：全部已无日期时提示“均已无截止日期与开始时间，无需清除”，不再报“未选择任何要修改的维度”。\n⑤ 清除截止后日历可见性（P3-C）：无截止日期的重复任务按循环规则回退展示，不再从日历月 / 周 / 日视图消失。\n⑥ 完成态口径收口（P3-B）：完成日集合命中今天即晋升为已完成（非循环日、跳过日同样生效），任务行勾选态与“今日完成”不再分叉。\n⑦ 回滚文案不再误报（P3-D）：区分“取消跳过已落盘”与“最终全量写”，仅两者都失败才提示“原日期可能仍为跳过”。\n⑧ 大字体不再被缩回（U-A）：统计卡与今日核心格子随系统字体缩放增高，默认字号下布局不变；README 顶部横幅同步指向当前发布仓（U-B）。\n⑨ 质量：新增 13 项回归测试；全量 1254 项通过零失败；dart analyze 零 error，warning 41 条与上版持平。\n\n四站（Gitee releases-5 + 内网 Forgejo + NAS GitLab 8567 + GitHub）发布，固定 release keystore 签名，arm64-v8a 单架构。",
-  "signature": "rYdspX3Mc7jjo89rd1mDrg1iOO+dwp14OLxIGrlvel1NUvbIjdqoBcVMuLE6kqC2tlINLUoJ+J5d/zGO6sblrw=="
+  "version": "3.2.6",
+  "apkUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/download/v3.2.6/app-release-3.2.6-arm64.apk",
+  "apkSha256": "c5aacd2c5a9518b49c8f26cd5dfdb7cc43d3b57f922f4145dd1d70ddee83337c",
+  "releaseUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/tag/v3.2.6",
+  "releaseNotes": "v3.2.6（报表大字体溢出收口 / 批量计数不再倒挂 / 完成态与日历口径横向推广：P2×2 + P3×4）\n\n本轮落地《有条功能与操作审计报告（v3.2.5）》的 P2×2 + P3×4。零新增权限；无结构迁移，旧数据零迁移。\n\n① 周报 / 月报指标卡不再溢出（P2-1）：2×2 指标卡网格的格子高度改由卡片自身的内容下界推导（mainAxisExtent），随系统字体缩放增长；320dp / textScale 2.0 下 4 张卡不再出现黄黑条纹，默认字号布局与上一版逐像素一致。\n② 批量编辑计数不再倒挂（P2-2）：无截止任务拆成“无截止且已被其它字段更新”与“无截止且完全无变化”两项，确认文案的“其中 N 条”永不超过其父项；成功横幅收进同一括号，不再读成“已更新 1 条 + 另外 2 条”。\n③ 一次性任务完成态统一（P3-1）：完成日集合命中今天即晋升已完成，不再只对重复任务生效；午夜重置与桌面小组件改用同一套判定（读完成日集合），App 全程不打开时小组件也不会把今天已办的任务继续列为待办。\n④ 日历不再回填历史（P3-2）：清除截止后的重复任务从今天起继续显示，不再出现在创建之前的历史月份，也不再重算历史日期的计划占时；仅有开始时间的任务条显示“HH:mm 起”。\n⑤ 首页摘要卡标题行不再被裁切（P3-3）：标题行改为可换行布局，放不下时右侧入口整段换行，日期过长时省略号收缩；数值文本在极端窄格下不再硬裁。\n⑥ 更新原因说明不再缺失（P3-4）：清单无可用直链时入口按钮改为“手动下载”并先打开“无法应用内更新”说明页，用户能看到未发起下载的原因后再决定是否前往发布页。\n⑦ 质量：新增 10 项回归测试；全量 1264 项通过零失败；dart analyze 零 error，warning 41 条与上版持平。\n\n四站（Gitee releases-5 + 内网 Forgejo + NAS GitLab 8567 + GitHub）发布，固定 release keystore 签名，arm64-v8a 单架构。",
+  "signature": "HW2djrZqYExAttC8JtAXZC77a/A6vtLmSgLKxfYFam8YIXZki6im8snQ2B37clOfRflLzYbGtpg83EhRU5yPqw=="
 }
