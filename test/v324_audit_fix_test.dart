@@ -177,13 +177,15 @@ void main() {
       expect(preview.$2, 0);
       expect(preview.$4, 2,
           reason: '旧实现把 noDueSkipped 锁在 changed==false 分支，真实场景恒为 0');
+      expect(preview.$7, 2, reason: 'P2-2：两条都被其它字段更新，无截止且已更新 = 2');
       final confirm = BatchEditSheet.confirmationMessage(
         count: 2,
         willUpdate: preview.$1,
         unchanged: preview.$2,
         dateSkipped: preview.$3,
         dateSkippedUnchanged: preview.$5,
-        noDueSkipped: preview.$4,
+        noDueUnchanged: preview.$6,
+        noDueUpdated: preview.$7,
         otherDims: true,
         plusDays: false,
       );
@@ -191,9 +193,9 @@ void main() {
       final success = BatchEditSheet.successMessage(
         count: 2,
         dateSkipped: preview.$3,
-        noDueSkipped: preview.$4,
+        noDueUpdated: preview.$7,
       );
-      expect(success, contains('2 条无截止任务未设置日期'));
+      expect(success, contains('2 条无截止日期，未设置日期'));
     });
 
     test('P3-A：全无日期 + 清除时零变更原因不得否定用户操作', () {

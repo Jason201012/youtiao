@@ -41,6 +41,9 @@ class UpdateDownloadDialog {
   /// 旧实现只在下载失败弹窗里有一份私有 `_openReleasePage`，入口弹层在
   /// `apkUrl == null` 时仍可点「立即更新」走进必然失败的下载弹窗。现在
   /// 入口与失败弹窗共用本方法，外跳前同样过 [UpdatePolicy.isAllowedReleaseUrl]。
+  ///
+  /// 调用顺序（P3-4，v3.2.5 审计）：入口弹层无直链时先 [show] 出「无法应用内更新」
+  /// 前置状态页，再由该页的「浏览器下载」按钮调用本方法——不再由入口直接外跳。
   static Future<void> openReleasePage(BuildContext context, UpdateInfo info) async {
     final url = info.releaseUrl;
     if (url == null || !UpdatePolicy.isAllowedReleaseUrl(url)) {
@@ -83,6 +86,8 @@ class _DownloadBodyState extends State<_DownloadBody> {
   bool _cancelled = false;
   String? _error;
   // P3-E（v3.2.4 审计）：清单没有合法 apkUrl 时走独立前置状态，不冒充下载失败。
+  // P3-4（v3.2.5 审计）：该前置状态现在**在正式路径可达**——更新弹窗在无直链时
+  // 改为打开本弹窗（而不是直接外跳浏览器），用户能读到「为什么不能应用内更新」。
   bool _noUrl = false;
   UpdateDownloader? _downloader;
   File? _apkFile;

@@ -76,33 +76,44 @@ class BatchEditSheet {
   /// N2-P2-1 / N2-P3-7（v3.2.2 审计）：批量编辑的**预演**纯函数。
   ///
   /// 返回 `(将更新, 完全无变化, 日期跳过的重复任务, 无截止被跳过,
-  /// 日期跳过且完全无变化)`。第五项是 P3-3 新增：把「日期跳过」作为
+  /// 日期跳过且完全无变化, 无截止且完全无变化, 无截止但其它字段已更新)`。
+  /// 第五项是 P3-3 新增：把「日期跳过」作为
   /// 「无变化」的子集表达，避免同一条重复任务在确认文案里被说两次。
   ///
   /// P2-A（v3.2.4 审计）：第四项不再藏在 `changed == false` 分支里——
   /// 「无截止 + 明天 + 高优先级」的任务会因优先级被计入「将更新」，旧实现
   /// 却漏报「日期未设置」，直接造成文案与事实相反。现在只要日期维度生效且
   /// 任务无截止，就无论其它字段是否变化一律计数。
+  ///
+  /// P2-2（v3.2.5 审计）：第四项（无截止总数）与 `unchanged` 在混合场景下
+  /// **不再有子集关系**——它既可能包含已被其它字段更新的任务。旧文案把总数
+  /// 写进「无变化 N 项（其中 …）」，出现「无变化 1 项（其中 2 条…）」的
+  /// 条数倒挂。这里把总数拆成第六 / 第七项（互斥且各有归属），文案按归属取用；
+  /// 第四项保留为总数，供零变更原因与 `BatchEditResult` 兼容。
+  ///
   /// 判据与 [TaskProvider.batchUpdateAs] 共用 [TaskProvider.batchTransformChanged]，
   /// 因此确认弹窗的「将更新 N 项」与实际落库结果严格一致。
-  static (int, int, int, int, int) previewChanges(
+  static (int, int, int, int, int, int, int) previewChanges(
     List<Task> targets,
     Task Function(Task) transform, {
     required bool dateChanging,
   }) {
     var willUpdate = 0;
-    var noDueSkipped = 0;
+    var noDueTotal = 0;
+    var noDueUnchanged = 0;
     var dateSkippedUnchanged = 0;
     for (final t in targets) {
       final next = transform(t);
       final changed = TaskProvider.batchTransformChanged(t, next);
       // P2-A（v3.2.4 审计）：无截止计数与「本次是否因其它字段变化」正交。
       // 重复任务的日期跳过已有独立口径，这里只统计非重复任务的「无截止」。
-      if (dateChanging && !t.isRepeating && t.dueDate == null) {
-        noDueSkipped++;
-      }
+      final noDue = dateChanging && !t.isRepeating && t.dueDate == null;
+      if (noDue) noDueTotal++;
       if (changed) {
         willUpdate++;
+      } else if (noDue) {
+        // P2-2：无截止且完全没变化——「其中」只能用它，条数必然 ≤ unchanged。
+        noDueUnchanged++;
       } else if (dateChanging && t.isRepeating) {
         dateSkippedUnchanged++;
       }
@@ -114,8 +125,10 @@ class BatchEditSheet {
       willUpdate,
       targets.length - willUpdate,
       dateSkipped,
-      noDueSkipped,
-      dateSkippedUnchanged
+      noDueTotal,
+      dateSkippedUnchanged,
+      noDueUnchanged,
+      noDueTotal - noDueUnchanged,
     );
   }
 
@@ -162,30 +175,39 @@ class BatchEditSheet {
   ///
   /// P2-A（v3.2.4 审计）：无截止提示不再锁死在 `unchanged > 0` 分支——
   /// 「无截止 + 改优先级」时全部任务都会被更新，但日期仍未设置，必须提示。
+  ///
+  /// P2-2（v3.2.5 审计）：入参由「无截止总数」拆成 [noDueUnchanged] 与
+  /// [noDueUpdated]。旧实现把总数写进「无变化 N 项（其中 …）」的括号里，
+  /// 混合场景（1 条无截止被更新 + 1 条无截止无变化）会输出
+  /// 「无变化 1 项（其中 2 条无截止日期…）」——条数相加超过所选条数。
+  /// 现在两个数各归其主：被更新的进「将更新 N 项（其中 …）」，无变化的进
+  /// 「无变化 N 项（其中 …）」，任一句的括号内数字都不超过其父项。
   static String confirmationMessage({
     required int count,
     required int willUpdate,
     required int unchanged,
     required int dateSkipped,
     required int dateSkippedUnchanged,
-    required int noDueSkipped,
+    required int noDueUnchanged,
+    required int noDueUpdated,
     required bool otherDims,
     required bool plusDays,
   }) {
     final b = StringBuffer('已选 $count 项：将更新 $willUpdate 项');
+    if (noDueUpdated > 0) {
+      // P2-A：用户选了「明天」却只改了优先级——日期没设，必须说清。
+      b.write('（其中 $noDueUpdated 条无截止日期，未设置日期）');
+    }
     if (unchanged > 0) {
       final reasons = <String>[];
       if (dateSkippedUnchanged > 0) {
         reasons.add('$dateSkippedUnchanged 条为重复任务，日期未改动');
       }
-      if (noDueSkipped > 0) {
-        reasons.add('$noDueSkipped 条无截止日期，未设置日期');
+      if (noDueUnchanged > 0) {
+        reasons.add('$noDueUnchanged 条无截止日期且其它所选字段无变化');
       }
       b.write('，无变化 $unchanged 项');
       if (reasons.isNotEmpty) b.write('（其中 ${reasons.join('；')}）');
-    } else if (noDueSkipped > 0) {
-      // P2-A：无变化为 0 时也要说清「日期没设」——用户选了「明天」却只改了优先级。
-      b.write('；$noDueSkipped 条无截止日期，未设置日期');
     }
     final updatedWithDateSkipped = dateSkipped - dateSkippedUnchanged;
     if (updatedWithDateSkipped > 0) {
@@ -201,15 +223,20 @@ class BatchEditSheet {
   ///
   /// `noDueSkipped` 此前只在零变更原因里出现，混合「明天 + 高优先级」时用户
   /// 完全看不到「无截止任务的日期没有设置」。这里与 `dateSkipped` 一并带出。
+  ///
+  /// P2-2（v3.2.5 审计）：入参由总数改为 [noDueUpdated]，并统一收进一个括号
+  /// ——旧文案「已更新 1 条任务；2 条无截止任务未设置日期」用分号并列两个
+  /// 数字，读起来像「一共 3 条」，而其中 1 条本身就是那 2 条之一。
   static String successMessage({
     required int count,
     required int dateSkipped,
-    required int noDueSkipped,
+    required int noDueUpdated,
   }) {
-    final parts = <String>['已更新 $count 条任务'];
-    if (dateSkipped > 0) parts.add('$dateSkipped 条重复任务的日期未改动');
-    if (noDueSkipped > 0) parts.add('$noDueSkipped 条无截止任务未设置日期');
-    return parts.join('；');
+    final notes = <String>[];
+    if (noDueUpdated > 0) notes.add('其中 $noDueUpdated 条无截止日期，未设置日期');
+    if (dateSkipped > 0) notes.add('$dateSkipped 条重复任务的日期未改动');
+    if (notes.isEmpty) return '已更新 $count 条任务';
+    return '已更新 $count 条任务（${notes.join('；')}）';
   }
 }
 
@@ -224,9 +251,13 @@ class BatchEditSheet {
 /// 互不混淆的口径：
 /// - [dateSkipped]：日期维度对重复任务无效而跳过的条数（**其它已选字段照常生效**，
 ///   不能说成「整条已跳过」）；
-/// - [noDueSkipped]：因无截止日期而无法按日期改动的条数；
+/// - [noDueSkipped]：因无截止日期而无法按日期改动的条数（总数）；
 /// - [unchanged]：transform 预演后完全无字段变化的条数。
 /// [noChangeReason] 由弹层按实际选择给出，文案不再把「无截止」误说成「已是目标状态」。
+///
+/// P2-2（v3.2.5 审计）：[noDueSkipped] 只作总数保留（零变更原因用它判「全无截止」），
+/// 成功横幅改用 [noDueUpdated]——它是「无截止但其它字段已被更新」的条数，必然
+/// ≤ [count]，与 [noDueUnchanged]（无截止且完全无变化）互斥且并集 = [noDueSkipped]。
 class BatchEditResult {
   final int batchId;
   final int count;
@@ -234,6 +265,8 @@ class BatchEditResult {
   final int dateSkipped;
   final int noDueSkipped;
   final int unchanged;
+  final int noDueUnchanged;
+  final int noDueUpdated;
   final String? noChangeReason;
   const BatchEditResult(
     this.batchId,
@@ -242,6 +275,8 @@ class BatchEditResult {
     this.dateSkipped = 0,
     this.noDueSkipped = 0,
     this.unchanged = 0,
+    this.noDueUnchanged = 0,
+    this.noDueUpdated = 0,
     this.noChangeReason,
   });
 }
@@ -355,6 +390,8 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
     final dateSkipped = preview.$3;
     final noDueSkipped = preview.$4;
     final dateSkippedUnchanged = preview.$5;
+    final noDueUnchanged = preview.$6;
+    final noDueUpdated = preview.$7;
     if (willUpdate == 0) {
       // 没有任何字段会变：不弹确认、不落库，把精确原因交给调用方提示并退出多选。
       Navigator.pop(
@@ -365,6 +402,8 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
           dateSkipped: dateSkipped,
           noDueSkipped: noDueSkipped,
           unchanged: unchanged,
+          noDueUnchanged: noDueUnchanged,
+          noDueUpdated: noDueUpdated,
           noChangeReason: BatchEditSheet.noChangeReason(
             total: count,
             dateChanging: dateChanging,
@@ -387,7 +426,8 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
           unchanged: unchanged,
           dateSkipped: dateSkipped,
           dateSkippedUnchanged: dateSkippedUnchanged,
-          noDueSkipped: noDueSkipped,
+          noDueUnchanged: noDueUnchanged,
+          noDueUpdated: noDueUpdated,
           otherDims: otherDims,
           plusDays: _due == BatchDueMode.plusDays,
         )),
@@ -440,6 +480,8 @@ class _BatchEditBodyState extends State<_BatchEditBody> {
         dateSkipped: dateSkipped,
         noDueSkipped: noDueSkipped,
         unchanged: unchanged,
+        noDueUnchanged: noDueUnchanged,
+        noDueUpdated: noDueUpdated,
       ),
     );
   }

@@ -265,12 +265,10 @@ class MidnightResetReceiver : BroadcastReceiver() {
                     val id = it.getString(0)
                     val dataStr = it.getString(1)
                     val obj = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
-                    if (shouldResetTask(obj)) {
-                        obj.put("status", "todo")
-                        obj.put("done", false)
-                        obj.remove("completedAt")
-                        updates.add(Pair(id, obj.toString()))
-                    }
+                    // P3-1（v3.2.5 审计）：晋升 + 重置统一走 syncCompletionState，
+                    // 不再只看「重复任务 done → todo」。
+                    if (!syncCompletionState(obj)) continue
+                    updates.add(Pair(id, obj.toString()))
                 }
             }
             for ((id, newData) in updates) {
@@ -392,12 +390,8 @@ class MidnightResetReceiver : BroadcastReceiver() {
             var changed = false
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                if (shouldResetTask(obj)) {
-                    obj.put("status", "todo")
-                    obj.put("done", false)
-                    obj.remove("completedAt")
-                    changed = true
-                }
+                // P3-1（v3.2.5 审计）：回退路径同样走晋升 + 重置的统一口径。
+                if (syncCompletionState(obj)) changed = true
             }
             if (changed) {
                 // S10 修复：:guard 进程在 onReceive 返回后可能被系统立即回收，
@@ -417,17 +411,73 @@ class MidnightResetReceiver : BroadcastReceiver() {
      *  而 Dart 侧录入重复任务时会把截止日钉成「创建当天 23:59」——创建次日该条件
      *  恒为 false，于是「每天喝水」第二天起**永远不会被重置回未完成**（App 不开时
      *  由本接收器负责重置，这一条同样失效）。重复任务是否继续循环只由 repeatUntil
-     *  与 skipDates（见 [isRecurrenceToday]）决定，Dart 侧已同步去掉该门槛。 */
-    private fun shouldResetTask(obj: JSONObject): Boolean {
+     *  与 skipDates（见 [isRecurrenceToday]）决定，Dart 侧已同步去掉该门槛。
+     *
+     *  P3-1（v3.2.5 审计）：本函数只是「重置分支」，不再代表完整的当天同步——
+     *  doneDates 晋升在 [syncCompletionState] 里先行处理（与 Dart 同序）。 */
+    private fun shouldResetTask(obj: JSONObject, today: String = todayStr()): Boolean {
         val repeat = parseRepeat(obj)
         if (repeat == RepeatMode.NONE) return false
         val status = obj.optString("status", "todo")
         val done = obj.optBoolean("done", false)
         if (status != "done" && !done) return false
-        val today = todayStr()
         if (!isRecurrenceToday(obj, repeat, today)) return false
         val compDate = datePart(obj.opt("completedAt"))
         return compDate == null || compDate < today
+    }
+
+    /** 单个任务 JSON 的「当天完成态」同步，与 Dart `TaskProvider._resetDailyIfNeeded` 同序：
+     *
+     *  ① **晋升**（P3-1，v3.2.5 审计）：`doneDates` 含今天 → status=done / done=true /
+     *     completedAt=now。**不区分是否重复**——Dart 的 `Task.isDoneOn` /
+     *     `isTaskCompletedOn` 对任何任务都先读 doneDates，而备份恢复 / iCal / 旧数据
+     *     可以给一次性任务带上 doneDates。旧实现只做「重复任务 done → todo」，
+     *     预打卡今天的一次性任务在 App 全程不打开时，小组件与库都停在未完成。
+     *  ② **重置**：重复任务 + 今天是循环日 + 已完成 + completedAt 早于今天 → todo。
+     *     一次性任务不重置（没有下一个循环日）。
+     *
+     *  返回 true 表示 obj 已被改写（调用方据此决定是否回写库）。 */
+    private fun syncCompletionState(obj: JSONObject): Boolean {
+        val today = todayStr()
+        if (doneDatesContain(obj, today)) {
+            val status = obj.optString("status", "todo")
+            val done = obj.optBoolean("done", false)
+            val compDate = datePart(obj.opt("completedAt"))
+            // 已是「今天完成」的完整形态 → 零改写，避免每次午夜都重写全部行。
+            if (status == "done" && done && compDate == today) return false
+            obj.put("status", "done")
+            obj.put("done", true)
+            obj.put("completedAt", nowIso())
+            return true
+        }
+        if (!shouldResetTask(obj, today)) return false
+        obj.put("status", "todo")
+        obj.put("done", false)
+        obj.remove("completedAt")
+        return true
+    }
+
+    /** `doneDates` 数组里是否有今天（yyyy-MM-dd）。含脏值容错：非字符串 / 过短一律跳过。 */
+    private fun doneDatesContain(obj: JSONObject, today: String): Boolean {
+        val arr = obj.optJSONArray("doneDates") ?: return false
+        for (i in 0 until arr.length()) {
+            if (datePart(arr.opt(i)) == today) return true
+        }
+        return false
+    }
+
+    /** 当前时刻的 ISO 时间戳，格式与 Dart `DateTime.toIso8601String()` 一致（本地时区、无后缀）。 */
+    private fun nowIso(): String {
+        val now = Calendar.getInstance()
+        return String.format(
+            "%04d-%02d-%02dT%02d:%02d:%02d.000",
+            now.get(Calendar.YEAR),
+            now.get(Calendar.MONTH) + 1,
+            now.get(Calendar.DAY_OF_MONTH),
+            now.get(Calendar.HOUR_OF_DAY),
+            now.get(Calendar.MINUTE),
+            now.get(Calendar.SECOND),
+        )
     }
 
     /** 重复规则枚举，与 Dart RepeatType 对应。 */

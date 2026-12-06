@@ -3145,6 +3145,12 @@ class TaskProvider extends ChangeNotifier {
   /// 现将晋升条件放宽为「doneDates 命中今天」（不要求当天是循环日），
   /// 与 [isTaskCompletedOn] / [Task.isDoneOn] 同源；重置为 todo 仍只在循环日
   /// 发生，避免改变「非循环日保持任务级状态」的既有行为。
+  ///
+  /// P3-1（v3.2.5 审计）：晋升条件再放宽到**非重复任务**。`Task.isDoneOn` /
+  /// `isTaskCompletedOn` 对任何任务都先读 [doneDates]，而旧实现在循环顶部
+  /// `if (!t.isRepeating) continue;` 把一次性任务整体排除——备份恢复 / iCal /
+  /// 旧数据带来的「非重复任务 + doneDates 含今天」仍会出现「今日完成 +1、
+  /// 任务行未勾选」。现在按每个任务先判晋升，再按「是否重复」分流重置分支。
   Future<bool> _resetDailyIfNeeded({bool tasksOnly = false}) async {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -3152,12 +3158,12 @@ class TaskProvider extends ChangeNotifier {
     var dailyDirty = false;
     for (var i = 0; i < _tasks.length; i++) {
       final t = _tasks[i];
-      if (!t.isRepeating) continue;
       if (t.doneDates.contains(todayKey)) {
         // P2-1：完成日口径优先于任务级状态——即使 completedAt 是昨天，
         // doneDates 命中今天也说明今天这一 occurrence 已被勾掉。
         // P3-B：不再要求 `repeatsOn(today)`——跳过日 / 规则变更后的空日子
         // 若已留下完成记录，也必须让任务行勾选态与「今日完成」一致。
+        // P3-1（v3.2.5）：非重复任务同享该口径（isDoneOn 不区分是否重复）。
         final c = t.completedAt;
         if (t.status != TaskStatus.done ||
             c == null || DateTime(c.year, c.month, c.day) != today) {
@@ -3166,6 +3172,9 @@ class TaskProvider extends ChangeNotifier {
         }
         continue;
       }
+      // 重置分支（done → todo）只对重复任务生效：一次性任务没有下一个循环日，
+      // 昨天完成的记录就该留在已完成区。
+      if (!t.isRepeating) continue;
       if (!t.repeatsOn(today)) continue;
       if (t.status == TaskStatus.done) {
         final c = t.completedAt;
@@ -3874,13 +3883,23 @@ class TaskProvider extends ChangeNotifier {
   /// 旧实现仅按 dueDate 命中日期，导致这种重复任务仍循环 / 仍提醒，却从日历
   /// 月 / 周 / 日视图完全消失。这里对其回退为 `repeatsOn(day)` 展示（与
   /// `isTaskEventOn` 的无截止重复任务口径一致），有 dueDate 的行为保持不变。
+  ///
+  /// P3-2（v3.2.5 审计）：回退分支补下界 `day >= 今天`。旧实现只有上界
+  /// （repeatUntil / skipDates），daily 规则对任意日期恒为 true——一条「每天」
+  /// 任务被清除截止后会在**全部历史月份**的每一天出现，并把历史日期的
+  /// 「计划占时」重新计入。Task 模型没有 createdAt，无法精确回到创建日，
+  /// 故以「当前日」为下界：清除截止后从今天起继续可见，不回填历史。
   List<Task> tasksDueOn(DateTime day) {
     final d = _dateOnly(day);
+    final today = _dateOnly(DateTime.now());
     final list = _tasks.where((t) {
       if (t.deletedAt == null && t.dueDate != null) {
         return _dateOnly(t.dueDate!) == d;
       }
-      return t.deletedAt == null && t.isRepeating && t.repeatsOn(d);
+      return t.deletedAt == null &&
+          t.isRepeating &&
+          !d.isBefore(today) &&
+          t.repeatsOn(d);
     }).toList();
     // 无 dueDate 的重复任务没有可比较的时刻，统一排在当天有时刻的任务之后。
     list.sort((a, b) {

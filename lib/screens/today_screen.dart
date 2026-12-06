@@ -218,6 +218,9 @@ class TodayCoreGrid extends StatelessWidget {
                     Text(
                       it.value,
                       maxLines: 1,
+                      // P3-3（v3.2.5 审计）：与 StatCard 同口径——大字体 + 窄格
+                      // （如「100/100」）此前无 overflow 会被硬裁成残字。
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.bold,

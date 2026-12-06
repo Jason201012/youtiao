@@ -256,7 +256,9 @@ class HomeScreenState extends State<HomeScreen> {
       content: undoContent(BatchEditSheet.successMessage(
         count: n.count,
         dateSkipped: n.dateSkipped,
-        noDueSkipped: n.noDueSkipped,
+        // P2-2（v3.2.5 审计）：成功横幅只带「无截止但已被其它字段更新」的条数，
+        // 它是 count 的子集；旧实现传总数，会出现「已更新 1 条；2 条无截止…」。
+        noDueUpdated: n.noDueUpdated,
       )),
       expiredHint: '这 $n.count 条任务的撤销窗口已结束',
       // P2-2（v2.9.6 审计）：undoBatchEdit 返回是否真正生效，失效时由

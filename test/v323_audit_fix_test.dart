@@ -266,10 +266,11 @@ void main() {
   // ── P3-2 ~ P3-4 批量编辑 ─────────────────────────────────────────
   group('P3-2~P3-4 批量编辑语义与文案', () {
     test('P3-2 成功文案带出无截止任务未设置日期', () {
+      // P2-2（v3.2.5 审计）：入参由「无截止总数」改为「无截止且已被更新」的条数。
       final s = BatchEditSheet.successMessage(
-          count: 2, dateSkipped: 0, noDueSkipped: 2);
+          count: 2, dateSkipped: 0, noDueUpdated: 2);
       expect(s, contains('已更新 2 条任务'));
-      expect(s, contains('2 条无截止任务未设置日期'));
+      expect(s, contains('2 条无截止日期，未设置日期'));
     });
 
     test('P3-3 确认文案把重复任务日期跳过作为无变化的子集，只说一次', () {
@@ -279,7 +280,8 @@ void main() {
         unchanged: 1,
         dateSkipped: 1,
         dateSkippedUnchanged: 1,
-        noDueSkipped: 0,
+        noDueUnchanged: 0,
+        noDueUpdated: 0,
         otherDims: false,
         plusDays: false,
       );
@@ -294,7 +296,8 @@ void main() {
         unchanged: 0,
         dateSkipped: 1,
         dateSkippedUnchanged: 0,
-        noDueSkipped: 0,
+        noDueUnchanged: 0,
+        noDueUpdated: 0,
         otherDims: true,
         plusDays: false,
       );

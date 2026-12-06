@@ -527,29 +527,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
   Widget _taskChip(Task task, Color onBg, bool isDark, dynamic ext,
       {bool dense = false}) {
     final pColor = _priorityColor(task.priority, isDark);
-    // T2-1 / T2-2（v2.9.2 功能增强）：条上时间标签三态——
-    // ① 跨天区间任务：显示「起-止」日期带（M/d-M/d），一眼看出这是区间带的一段；
-    // ② 带时刻且有预估的一次性任务：显示「起-止」时刻（截止 − 预估 = 占用起点），
-    //    周视图的轻量「时间网格」表达，无需整页像素网格即可看出占时；
-    // ③ 其余：维持原「HH:mm」或空。
-    final String time;
-    if (_isSpanTask(task)) {
-      final s = task.startDate!;
-      final d0 = task.dueDate!;
-      time = '${s.month}/${s.day}-${d0.month}/${d0.day}';
-    } else if (_hasTime(task.dueDate)) {
-      final end = task.dueDate!;
-      if (!task.done && task.hasEstimate) {
-        final start =
-            end.subtract(Duration(minutes: task.estimateMinutes!));
-        time = '${DateFormat('HH:mm').format(start)}-'
-            '${DateFormat('HH:mm').format(end)}';
-      } else {
-        time = DateFormat('HH:mm').format(end);
-      }
-    } else {
-      time = '';
-    }
+    // T2-1 / T2-2（v2.9.2 功能增强）：条上时间标签三态见 [calendarChipTimeLabel]。
+    // P3-2（v3.2.5 审计）：计算抽为顶层纯函数，便于直接单测「仅开始时间」分支。
+    final String time = calendarChipTimeLabel(task);
     final child = Container(
       width: double.infinity,
       margin: const EdgeInsets.only(bottom: 2),
@@ -1172,13 +1152,46 @@ String _planLabel(int mins) {
 }
 
 /// T2-1：截止是否带「具体时刻」。
-///
 /// P2-10（v2.9.9 审计）：复用 [dueIsPureDateForm]（00:00 与 23:59 都是纯日期
 /// 形态）——旧实现只判 `hour != 0 || minute != 0`，长按新建预填的 23:59 被
 /// 误判为「带时刻」，任务条恒显示「起-止」时刻（如 23:29-23:59），与
 /// 「23:59 = 当天截止」的语义自相矛盾。判秒口径与 dueIsPureDateForm 一致
 /// （不判秒）。
 bool _hasTime(DateTime? d) => d != null && !dueIsPureDateForm(d);
+
+/// 日历任务条上的时间标签（T2-1 / T2-2 起，P3-2 v3.2.5 审计抽为顶层纯函数）。
+///
+/// 四态：
+/// ① **跨天区间任务**：显示「起-止」日期带（M/d-M/d），一眼看出这是区间带的一段；
+/// ② **带时刻的截止**：有预估且未完成时显示「起-止」时刻（截止 − 预估 = 占用起点），
+///    周视图的轻量「时间网格」表达；否则只显示截止「HH:mm」；
+/// ③ **只有开始时刻**（P3-2，v3.2.5 审计）：显示「HH:mm 起」。清除截止后的重复任务
+///    靠 startDate 参与日历，旧实现只读 dueDate，时间标签整段消失——用户看到一条
+///    任务条却不知道它 14:00 开始；
+/// ④ 其余：空串（纯日期形态不带时刻，不显示多余信息）。
+///
+/// 抽成顶层函数是为了让「仅开始时间」这条新分支能被直接单测（widget 测试需要
+/// 整个 CalendarScreen 的 Provider 环境）。
+String calendarChipTimeLabel(Task task) {
+  if (_isSpanTask(task)) {
+    final s = task.startDate!;
+    final d0 = task.dueDate!;
+    return '${s.month}/${s.day}-${d0.month}/${d0.day}';
+  }
+  if (_hasTime(task.dueDate)) {
+    final end = task.dueDate!;
+    if (!task.done && task.hasEstimate) {
+      final start = end.subtract(Duration(minutes: task.estimateMinutes!));
+      return '${DateFormat('HH:mm').format(start)}-'
+          '${DateFormat('HH:mm').format(end)}';
+    }
+    return DateFormat('HH:mm').format(end);
+  }
+  if (_hasTime(task.startDate)) {
+    return '${DateFormat('HH:mm').format(task.startDate!)} 起';
+  }
+  return '';
+}
 
 /// 完成数 → 热力等级（0~4）。
 int _level(int n) {

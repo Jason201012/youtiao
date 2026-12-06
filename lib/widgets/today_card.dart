@@ -37,28 +37,46 @@ class TodayCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
+          // P3-3（v3.2.5 审计）：这一行此前「今日 + 日期 + Spacer + 查看今日安排」
+          // 全部是固有宽度，320dp / textScale 2.0 下横向溢出 178px（日期「12月6日
+          // 周日」在 1.3 就已接近可用宽度）。改为 [Wrap] + spaceBetween：
+          // 放得下时仍是「左标题 / 右入口」，放不下时右侧入口整段换到下一行，
+          // 而不是把文字压成黄黑条纹；日期本身在 Row 内可省略号收缩。
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.end,
+            runSpacing: 4,
+            spacing: 8,
             children: [
-              Text(
-                '今日',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: onBg,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                today.dateLabel,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  color: ext.meta,
-                ),
-              ),
-              const Spacer(),
               Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    '今日',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: onBg,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      today.dateLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: ext.meta,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     '查看今日安排',

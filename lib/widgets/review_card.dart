@@ -117,13 +117,7 @@ class WeeklyMetrics extends StatelessWidget {
       _Metric(value: '${r.pomodoroCount}', label: '番茄数', color: accent),
       _Metric(value: '$habitPct%', label: '习惯达成', color: habitColor),
     ];
-    return GridView.count(
-      crossAxisCount: 2,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: 12,
-      crossAxisSpacing: 12,
-      childAspectRatio: 1.7,
+    return StatCardGrid(
       children: [
         for (final it in items)
           StatCard(value: it.value, label: it.label, valueColor: it.color),

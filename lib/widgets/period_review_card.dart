@@ -64,13 +64,10 @@ class PeriodMetrics extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        GridView.count(
-          crossAxisCount: 2,
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          mainAxisSpacing: 12,
-          crossAxisSpacing: 12,
-          childAspectRatio: 1.7,
+        // P2-1（v3.2.5 审计）：固定 1.7 宽高比在 GridView 紧约束下会压扁卡片，
+        // 大字体（320dp / textScale 2.0）4 张卡全部溢出 41px。改走 [StatCardGrid]
+        // ——格子高度与 StatCard 的 minHeight 同源，随 textScale 增长。
+        StatCardGrid(
           children: [
             for (final it in items)
               StatCard(value: it.value, label: it.label, valueColor: it.color),

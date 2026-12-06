@@ -37,6 +37,10 @@ class StatCard extends StatelessWidget {
         Text(
           value,
           maxLines: 1,
+          // P3-3（v3.2.5 审计）：数值文本此前只有 maxLines 无 overflow，
+          // 大字体 + 窄格（如「100/100」「1234」）会被硬裁切成半个数字。
+          // 让其在极端约束下退化省略号，至少不出现残字。
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
               fontSize: 24, fontWeight: FontWeight.bold, color: valueColor),
         ),
@@ -84,6 +88,74 @@ class StatCard extends StatelessWidget {
         onTap: onTap,
         child: child,
       ),
+    );
+  }
+
+  /// 网格消费者的格子高度下界（P2-1，v3.2.5 审计）。
+  ///
+  /// `GridView` 给子项的是**紧约束**：格子高度由 `childAspectRatio` 定死，
+  /// 卡片自身的 `minHeight` 会被父约束压回格子高度。于是周报 / 月报的 2×2
+  /// 指标卡在 textScale 2.0、320dp 下内容超出格子 41px，出现黄黑条纹。
+  ///
+  /// 这里把「格子高度」显式算出来交给 `SliverGridDelegate.mainAxisExtent`，
+  /// 与 [StatCard] build 内的 `minHeight` 同源（同一公式，避免两处漂移）：
+  /// - 默认字号：沿用旧宽高比 [baseAspect] 推出的格子高度，布局零变化；
+  /// - 大字体：取「宽高比高度」与「minHeight」中的较大者，保证内容不被压扁。
+  static double gridCellExtent(
+    BuildContext context,
+    double cellWidth, {
+    double baseAspect = 1.7,
+  }) {
+    final scale = MediaQuery.of(context).textScaler.scale(1);
+    final base = cellWidth / baseAspect;
+    if (scale <= 1) return base;
+    final need = 76 * scale + 24;
+    return need > base ? need : base;
+  }
+}
+
+/// 2 列指标卡网格（周报 / 月报的 4 连指标）。
+///
+/// P2-1（v3.2.5 审计）：旧实现各处直接写 `GridView.count(childAspectRatio: 1.7)`，
+/// 固定宽高比在 `GridView` 的紧约束下会压扁卡片内容（大字体溢出）。这里收成
+/// 唯一实现：格子高度由 [StatCard.gridCellExtent] 计算，消费者只提供卡片列表。
+class StatCardGrid extends StatelessWidget {
+  final List<Widget> children;
+  final double baseAspect;
+  final double spacing;
+  const StatCardGrid({
+    super.key,
+    required this.children,
+    this.baseAspect = 1.7,
+    this.spacing = 12,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (ctx, c) {
+        // 单格宽度：总宽减去一列间距后对半分（与 crossAxisCount=2 一致）。
+        final cellWidth = (c.maxWidth - spacing) / 2;
+        final extent = StatCard.gridCellExtent(
+          ctx,
+          cellWidth < 0 ? 0 : cellWidth,
+          baseAspect: baseAspect,
+        );
+        return GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: EdgeInsets.zero,
+          itemCount: children.length,
+          itemBuilder: (_, i) => children[i],
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            mainAxisSpacing: spacing,
+            crossAxisSpacing: spacing,
+            // 大字体下 mainAxisExtent 优先于宽高比，避免紧约束压出 RenderFlex 溢出。
+            mainAxisExtent: extent,
+          ),
+        );
+      },
     );
   }
 }

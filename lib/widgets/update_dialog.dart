@@ -60,15 +60,19 @@ class UpdateDialog {
           FilledButton(
             onPressed: () {
               Navigator.pop(ctx);
-              // P3-E：无可用直链时直接走浏览器兜底，不进入必然失败的下载弹窗。
-              if (noApkUrl) {
-                UpdateDownloadDialog.openReleasePage(context, info);
-                return;
-              }
-              // 应用内下载并安装，不再跳转到浏览器。
+              // P3-E（v3.2.4 审计）：无可用直链时不提供「立即更新」，避免进入
+              // 必然失败的下载弹窗。
+              // P3-4（v3.2.5 审计）：旧实现此时直接外跳浏览器，用户只看到按钮
+              // 变成「浏览器下载」，没有任何原因说明；发布说明声称的「独立前置
+              // 状态」因此在正式路径不可达（只有测试直连能走到）。现改为进入
+              // [UpdateDownloadDialog] 的前置状态页（标题「无法应用内更新」+
+              // 未发起下载的说明），由用户在那里选择是否外跳。
               UpdateDownloadDialog.show(context, info);
             },
-            child: Text(noApkUrl ? '浏览器下载' : '立即更新'),
+            // P3-4（v3.2.5 审计）：按钮文案改为「手动下载」——它现在先打开
+            // 前置状态说明页（标题「无法应用内更新」），再由用户选择外跳，
+            // 与页内「浏览器下载」按钮区分开，避免同名按钮连续点两次。
+            child: Text(noApkUrl ? '手动下载' : '立即更新'),
           ),
         ],
       ),

@@ -160,7 +160,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
                     while (it.moveToNext()) {
                         val id = it.getString(0)
                         val obj = runCatching { JSONObject(it.getString(1)) }.getOrNull() ?: continue
-                        if (!isActive(obj)) continue
+                        if (!isActive(obj, today)) continue
                         if (isTodayRelevant(obj, today)) {
                             list.add(
                                 WidgetTask(
@@ -177,10 +177,27 @@ class TodayWidgetProvider : AppWidgetProvider() {
         }
 
         // ===== 任务 JSON 字段解析（与 Dart Task 完全一致）=====
-        private fun isActive(obj: JSONObject): Boolean {
+        /** 「今天仍需处理」= 任务级未完成 **且** occurrence 级今天未勾选。
+         *
+         *  P3-1（v3.2.5 审计）：旧实现只看 `status/done`，而 Dart 的 `Task.isDoneOn`
+         *  对任何任务都先读 `doneDates`——预打卡 / 备份恢复带来的「doneDates 含今天、
+         *  status 仍 todo」在 App 内显示为已完成，桌面小组件却继续列在待办里，
+         *  且 App 全程不打开时要等下次启动才自愈。这里补读 doneDates（只判今天，
+         *  历史完成日不影响今天是否已办）。 */
+        private fun isActive(obj: JSONObject, today: String): Boolean {
             val status = obj.optString("status", "todo")
             val done = obj.optBoolean("done", false)
-            return status != "done" && !done
+            if (status == "done" || done) return false
+            return !doneDatesContain(obj, today)
+        }
+
+        /** `doneDates` 数组里是否有今天（yyyy-MM-dd），与 Dart `isDoneOn` 同口径。 */
+        private fun doneDatesContain(obj: JSONObject, today: String): Boolean {
+            val arr = obj.optJSONArray("doneDates") ?: return false
+            for (i in 0 until arr.length()) {
+                if (datePart(arr.opt(i)) == today) return true
+            }
+            return false
         }
 
         private fun isTodayRelevant(obj: JSONObject, today: String): Boolean {
