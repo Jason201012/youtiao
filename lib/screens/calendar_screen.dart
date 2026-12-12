@@ -22,6 +22,9 @@ import 'package:todolist/widgets/task_toggle_undo.dart';
 import 'package:todolist/widgets/new_task_sheet.dart';
 // U2-4（v2.9.1 审计）：日历日期弹层里的任务行可点进任务详情页。
 import 'package:todolist/screens/task_detail_screen.dart';
+// P2-3（v3.2.7 审计）：日期弹层挂 SheetMessageHost——撤销条 / 失败提示此前
+// 挂在被弹层整块盖住的根 Scaffold 上，用户看不到也点不到。
+import 'package:todolist/widgets/sheet_message.dart';
 
 /// 任务日历（月 / 周视图）：
 /// - 按任务到期日（dueDate）排布，月视图每格显示当天到期任务，周视图为 7 天列；
@@ -198,14 +201,21 @@ class _CalendarScreenState extends State<CalendarScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 // 概览 + 视图切换
+                // P2-4（v3.2.7 审计）：概览文案收进 Flexible——textScale 2.0 时
+                // 「连续 N 天」+ 视图切换在 320dp 上横向溢出 52px。
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('连续 ${provider.currentStreak} 天',
-                        style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
-                            color: onBg)),
+                    Flexible(
+                      child: Text('连续 ${provider.currentStreak} 天',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                              color: onBg)),
+                    ),
+                    const SizedBox(width: 8),
                     _buildViewToggle(ext, base),
                   ],
                 ),
@@ -282,6 +292,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
       child: Column(
         children: [
           // 月份导航
+          // P2-4（v3.2.7 审计）：月份标题收进 Flexible——textScale 2.0 时
+          // 「YYYY年M月 · 完成 N」+ 两个 IconButton 横向溢出 258px。
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -291,9 +303,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 splashRadius: 18,
                 tooltip: '上个月',
               ),
-              Text('${_focused.year}年${_focused.month}月 · 完成 $monthCount',
-                  style: TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.bold, color: onBg)),
+              Flexible(
+                child: Text('${_focused.year}年${_focused.month}月 · 完成 $monthCount',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontSize: 15, fontWeight: FontWeight.bold, color: onBg)),
+              ),
               IconButton(
                 onPressed: () => _shiftMonth(1),
                 icon: Icon(Symbols.chevron_right, size: 22, color: onBg),
@@ -333,24 +350,51 @@ class _CalendarScreenState extends State<CalendarScreen> {
           ),
           const SizedBox(height: 6),
           // 日期网格
-          GridView.count(
-            crossAxisCount: 7,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            childAspectRatio: 1.0,
-            children: [
-              for (int i = 0; i < cells; i++)
-                _buildMonthCell(i, leading, daysInMonth, _focused, today,
-                    counts, base, isDark, onBg, ext, provider),
-            ],
+          //
+          // P2-4（v3.2.7 审计）：`childAspectRatio: 1.0` 把格子高度钉死为「格宽」，
+          // 内部日期数字 / 任务条 / 计划占时全部随系统字号放大 —— textScale 2.0 时
+          // 每个「有任务条」的格子纵向溢出 3.3px、横向溢出 19px。v3.2.7 让每日重复
+          // 任务铺满未来日期后，从「偶尔一格」变成满屏黄黑条纹。
+          // 现改由 [monthCellExtent] 计算格子高度：默认字号仍等于格宽（旧布局零
+          // 变化），大字号按内容原文高度增长；同时把格内字号按 [kMonthCellMaxScale]
+          // 封顶——1/7 屏宽的密集数据格在 2.0 字号下物理上放不下（降字号上限是
+          // 表格类密集信息的标准做法，不改变页面其它区域的字号）。
+          LayoutBuilder(
+            builder: (bctx, constraints) {
+              final cellWidth = constraints.maxWidth / 7;
+              final mq = MediaQuery.of(bctx);
+              final capped = mq.textScaler.scale(1) <= kMonthCellMaxScale
+                  ? mq
+                  : mq.copyWith(
+                      textScaler: const TextScaler.linear(kMonthCellMaxScale));
+              return MediaQuery(
+                data: capped,
+                child: GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: cells,
+                  itemBuilder: (_, i) => _buildMonthCell(
+                      i, leading, daysInMonth, _focused, today, counts, base,
+                      isDark, onBg, ext, provider),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 7,
+                    mainAxisExtent: monthCellExtent(bctx, cellWidth),
+                  ),
+                ),
+              );
+            },
           ),
           const SizedBox(height: 12),
           // 图例
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+          // P2-4（v3.2.7 审计）：改 Wrap——2.0 字号下「完成越少 + 5 个色块 +
+          // 完成越多」在 320dp 上放不进一行。
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            runSpacing: 4,
             children: [
               Text('完成越少', style: TextStyle(fontSize: 11, color: ext.meta)),
-              const SizedBox(width: 6),
               for (int l = 0; l <= 4; l++)
                 Container(
                   margin: const EdgeInsets.symmetric(horizontal: 2),
@@ -369,7 +413,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
       ),
     );
   }
-
   Widget _buildMonthCell(
     int i,
     int leading,
@@ -392,14 +435,19 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final count = counts[date] ?? 0;
     final level = _level(count);
     final isToday = _sameDay(date, today);
-    // T2-1/T2-2：当天到期 + 跨天区间覆盖的任务。
-    // P3-10（v2.9.9 审计）：区间带排前面——take(2) 的截断窗口里优先保住跨天
-    // 区间带（它承载的是整段任务的可见性；单条任务还有 +N 兜底）。
-    final spanTasks = _spanTasksOn(provider, date);
-    final dueTasks = [
-      ...spanTasks,
-      ..._dueTasksOn(provider, date),
-    ];
+    // T2-1/T2-2：当天到期 + 跨天区间覆盖的任务，按 id 去重后统一走
+    // [calendarTasksOnDay]（P2-1，v3.2.7 审计：重复 + 跨天任务只算一条）。
+    //
+    // P3-10（v2.9.9 审计）曾把区间带排在最前，让 take(2) 的截断窗口优先保住
+    // 跨天区间带。U-2（v3.2.7 审计）改为「一次性任务优先」——v3.2.7 让带 dueDate
+    // 的每日重复任务出现在本月每个未来日，一个「每天」任务就占满每格两个条位，
+    // 真实的一次性安排被挤进 `+N`。分区保留原内部顺序（不排序），一次性在前。
+    final dueTasks = calendarTasksOnDay(provider, date);
+    final orderedTasks = monthCellOrderedTasks(dueTasks);
+    // P2-4（v3.2.7 审计）：大字号下每格只留 1 条任务条——格子高度按原文增长后
+    // 仍不足以再塞一条（再塞会挤掉日期数字），其余走 `+N`。
+    final textScale = MediaQuery.of(context).textScaler.scale(1);
+    final maxChips = textScale > 1 ? 1 : 2;
     // T2-1 / P2-8 / P2-9（v2.9.9 审计）：当日「计划占时」合计改走单一口径
     // [planMinutesOn]（与排程建议同源兜底、跨天只在首日计、暂停/跳过不计）。
     final planMin = planMinutesOn(provider, date);
@@ -454,12 +502,17 @@ class _CalendarScreenState extends State<CalendarScreen> {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  Text('$dayNum',
-                      style: TextStyle(
-                          fontSize: 12,
-                          fontWeight:
-                              isToday ? FontWeight.bold : FontWeight.w500,
-                          color: textColor)),
+                  // P2-4（v3.2.7 审计）：日期数字收进 Flexible——月格只有
+                  // 1/7 屏宽，大字号下两个数字就会横向溢出 3.2px（逐格重复）。
+                  Flexible(
+                    child: Text('$dayNum',
+                        maxLines: 1,
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight:
+                                isToday ? FontWeight.bold : FontWeight.w500,
+                            color: textColor)),
+                  ),
                   const SizedBox(width: 2),
                   // P0-3：农历小字靠右对齐，格子窄时自动省略，不挤压日期数字。
                   if (lunar.text.isNotEmpty)
@@ -480,25 +533,31 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 ],
               ),
               const SizedBox(height: 2),
-              if (dueTasks.isNotEmpty)
+              if (orderedTasks.isNotEmpty)
                 ...[
-                  for (final t in dueTasks.take(2))
-                    _taskChip(t, onBg, isDark, ext, dense: true),
-                  if (dueTasks.length > 2)
+                  for (final t in orderedTasks.take(maxChips))
+                    _taskChip(t, onBg, isDark, ext, dense: true, day: date),
+                  if (orderedTasks.length > maxChips)
                     Padding(
                       padding: const EdgeInsets.only(top: 1, left: 2),
-                      child: Text('+${dueTasks.length - 2}',
+                      child: Text('+${orderedTasks.length - maxChips}',
                           style: TextStyle(fontSize: 10, color: ext.meta)),
                     ),
                 if (focusMin > 0)
                   Padding(
                     padding: const EdgeInsets.only(top: 1, left: 2),
+                    // P2-4（v3.2.7 审计）：行内文案改为 Flexible + 省略号——
+                    // 9px 图标 + 无界 Text 在大字号下横向溢出 19px（逐格重复）。
                     child: Row(
                       children: [
                         Icon(Symbols.timer, size: 9, color: ext.meta),
                         const SizedBox(width: 2),
-                        Text(focusLabel,
-                            style: TextStyle(fontSize: 10, color: ext.meta)),
+                        Flexible(
+                          child: Text(focusLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 10, color: ext.meta)),
+                        ),
                       ],
                     ),
                   ),
@@ -510,8 +569,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       children: [
                         Icon(Symbols.schedule, size: 9, color: ext.meta),
                         const SizedBox(width: 2),
-                        Text(_planLabel(planMin),
-                            style: TextStyle(fontSize: 10, color: ext.meta)),
+                        Flexible(
+                          child: Text(_planLabel(planMin),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 10, color: ext.meta)),
+                        ),
                       ],
                     ),
                   ),
@@ -524,22 +587,37 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   /// 单个任务条：完成态灰显且不可拖；未完成态可长按拖拽改期。
+  ///
+  /// [day]：该任务条所在的日期。P2-2（v3.2.7 审计）——旧实现一律读任务级
+  /// `task.done`，而日期弹层的勾选框已改读 [Task.isDoneOn]，于是重复任务出现
+  /// 两套状态：
+  /// ① 今天勾一次 → `markOccurrenceDone(今天)` 同步任务级 `status=done` →
+  ///    明天、后天…每条任务条都划删除线，弹层勾选框却是未勾选；
+  /// ② 未来日勾选 → 任务级 `done` 保持 false → 该日任务条仍按未完成渲染，
+  ///    用户看不到任何完成反馈。
+  /// 现按「这一天」判定（见 [calendarChipDoneOn]）：重复任务读该日 occurrence，
+  /// 一次性任务仍读任务级 `done`。
   Widget _taskChip(Task task, Color onBg, bool isDark, dynamic ext,
-      {bool dense = false}) {
+      {bool dense = false, DateTime? day}) {
     final pColor = _priorityColor(task.priority, isDark);
+    final done = calendarChipDoneOn(task, day);
     // T2-1 / T2-2（v2.9.2 功能增强）：条上时间标签三态见 [calendarChipTimeLabel]。
     // P3-2（v3.2.5 审计）：计算抽为顶层纯函数，便于直接单测「仅开始时间」分支。
-    final String time = calendarChipTimeLabel(task);
+    // U-3（v3.2.7 审计）：跨天 + 重复任务在循环日改显示「当天这次循环」的时刻。
+    final String time = calendarChipTimeLabel(task, day: day);
+    // P2-4（v3.2.7 审计）：月格（dense）在大字号下不再渲染时间标签——格宽固定
+    // 为 1/7 屏宽，「12/18-12/20」这类标签在 textScale 2.0 时会把标题挤成残字。
+    final showTime = time.isNotEmpty &&
+        !(dense && MediaQuery.of(context).textScaler.scale(1) > 1);
     final child = Container(
       width: double.infinity,
       margin: const EdgeInsets.only(bottom: 2),
       padding: EdgeInsets.symmetric(
           horizontal: dense ? 4 : 8, vertical: dense ? 2 : 7),
       decoration: BoxDecoration(
-        color: task.done ? Colors.transparent : pColor.withAlpha(26),
+        color: done ? Colors.transparent : pColor.withAlpha(26),
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(
-            color: pColor.withAlpha(task.done ? 50 : 110), width: 1),
+        border: Border.all(color: pColor.withAlpha(done ? 50 : 110), width: 1),
       ),
       child: Row(
         children: [
@@ -560,10 +638,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 style: TextStyle(
                     fontSize: dense ? 10 : 13,
                     fontWeight: FontWeight.w500,
-                    color: task.done ? ext.meta : onBg,
-                    decoration: task.done ? TextDecoration.lineThrough : null)),
+                    color: done ? ext.meta : onBg,
+                    decoration: done ? TextDecoration.lineThrough : null)),
           ),
-          if (time.isNotEmpty)
+          if (showTime)
             Padding(
               padding: const EdgeInsets.only(left: 4),
               child: Text(time,
@@ -573,7 +651,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       ),
     );
 
-    if (task.done) return child; // 已完成不可拖拽改期
+    if (done) return child; // 该日已完成不可拖拽改期
 
     // T2-2（v2.9.2 功能增强）：跨天区间任务不支持拖拽改期——改 dueDate 会把
     // 区间带撕裂（startDate 仍是旧起点，区间语义残缺），长按给出正确路径提示
@@ -764,7 +842,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   Widget _weekColumn(DateTime d, String label, TaskProvider provider, Color base,
       bool isDark, Color onBg, dynamic ext, DateTime today) {
     // T2-1/T2-2：当天到期 + 跨天区间覆盖的任务。
-    final dueTasks = _tasksOnDay(provider, d);
+    final dueTasks = calendarTasksOnDay(provider, d);
     final isToday = _sameDay(d, today);
     final track = isDark ? AppColors.darkTrack : AppColors.lightTrack;
     // P3-9（v2.9.9 审计）：周视图补当日计划占时合计（月视图有、周视图此前没有）。
@@ -837,7 +915,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       itemCount: dueTasks.length,
                       separatorBuilder: (_, __) => const SizedBox(height: 6),
                       itemBuilder: (_, idx) =>
-                          _taskChip(dueTasks[idx], onBg, isDark, ext),
+                          _taskChip(dueTasks[idx], onBg, isDark, ext, day: d),
                     ),
             ),
           ],
@@ -864,7 +942,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   // P2-8 / P2-9 / P2-11 的当日任务与占时逻辑见文件尾部的顶层函数
-  //（_dueTasksOn / _spanTasksOn / _tasksOnDay / planMinutesOn）——纯
+  //（_dueTasksOn / _spanTasksOn / calendarTasksOnDay / planMinutesOn）——纯
   // 「provider + date → 结果」，不读 State 字段，顶层化后可不经 widget 直测。
 
   void _openDay(TaskProvider provider, DateTime date) {
@@ -881,10 +959,16 @@ class _CalendarScreenState extends State<CalendarScreen> {
         initialChildSize: 0.5,
         maxChildSize: 0.85,
         expand: false,
-        builder: (_, controller) => Consumer<TaskProvider>(
-          builder: (ctx2, p, _) {
+        // P2-3（v3.2.7 审计）：日期弹层此前是**唯一**没挂 [SheetMessageHost]
+        // 的弹层——`showUndoSnackBar` / 落盘失败提示挂在被弹层整块盖住的主
+        // Scaffold 上，v3.2.7 承诺的「撤销仍为 10 秒」在这里不可达（探针实测
+        // hosts=0、SnackBar 完全落在弹层矩形内）。挂上宿主后，弹层内的勾选
+        // 提示与失败回执改为在弹层子树上渲染。
+        builder: (_, controller) => SheetMessageHost(
+          child: Consumer<TaskProvider>(
+            builder: (ctx2, p, _) {
             // T2-1/T2-2：当天到期 + 跨天区间覆盖的任务。
-            final tasks = _tasksOnDay(p, date);
+            final tasks = calendarTasksOnDay(p, date);
             // P3-9（v2.9.9 审计）：计数拆开——旧文案「到期 N 个」把跨天任务一并
             // 计入（把「覆盖到当天」说成「当天到期」）；同时补当日计划占时合计。
             //
@@ -898,6 +982,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
             final planMin = planMinutesOn(p, date);
             // U7：取 appColors 让暗色模式也能正确显示次要文本。
             final ext = appColors(ctx2);
+            // P2-4（v3.2.7 审计）：大字号下标题行改用「纯文本 + Wrap」形态。
+            final hugeText = MediaQuery.of(ctx2).textScaler.scale(1) > 1;
             return Column(
               children: [
                 const SizedBox(height: 10),
@@ -911,7 +997,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+                  // P2-4（v3.2.7 审计）：旧实现是三个裸 `Text` 的 `Row`——日期 +
+                  // 「当天 N 个 · 其中跨天 M 段」+「计划 Xh」在 textScale 2.0 时
+                  // 横向溢出 208px。现日期固定、右侧计数与计划收进 Expanded(Wrap)：
+                  // 放不下就换行，永不溢出。
                   child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(DateFormat('M月d日').format(date),
                           style: TextStyle(
@@ -919,20 +1010,41 @@ class _CalendarScreenState extends State<CalendarScreen> {
                               fontWeight: FontWeight.bold,
                               color: onBg)),
                       const SizedBox(width: 8),
-                      Text(
-                        calendarDayCountLabel(tasks.length, spanCount),
-                        // U7：用 ext.meta 替代硬编码的 lightMeta，否则暗色
-                        // 模式下「M 月 d 日」旁的次要文本仍是浅灰、读不清。
-                        style: TextStyle(fontSize: 13, color: ext.meta),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 10,
+                          runSpacing: 2,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              calendarDayCountLabel(tasks.length, spanCount),
+                              // U7：用 ext.meta 替代硬编码的 lightMeta，否则暗色
+                              // 模式下「M 月 d 日」旁的次要文本仍是浅灰、读不清。
+                              style: TextStyle(fontSize: 13, color: ext.meta),
+                            ),
+                            if (planMin > 0)
+                              // P2-4：大字号下计划文案退化为纯文本（去掉前导
+                              // 图标）——`Row(mainAxisSize.min)` 在 Wrap 里拿到的是
+                              // 「换行后剩余宽度」（探针实测 94.5dp），图标 + 文本
+                              // 的自然宽仍会横向溢出 65px。纯 Text 由 Wrap 整行放下。
+                              hugeText
+                                  ? Text('计划 ${_planLabel(planMin)}',
+                                      style: TextStyle(
+                                          fontSize: 12, color: ext.meta))
+                                  : Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Symbols.schedule,
+                                            size: 12, color: ext.meta),
+                                        const SizedBox(width: 2),
+                                        Text('计划 ${_planLabel(planMin)}',
+                                            style: TextStyle(
+                                                fontSize: 12, color: ext.meta)),
+                                      ],
+                                    ),
+                          ],
+                        ),
                       ),
-                      if (planMin > 0) ...[
-                        const SizedBox(width: 10),
-                        Icon(Symbols.schedule, size: 12, color: ext.meta),
-                        const SizedBox(width: 2),
-                        Text('计划 ${_planLabel(planMin)}',
-                            style:
-                                TextStyle(fontSize: 12, color: ext.meta)),
-                      ],
                     ],
                   ),
                 ),
@@ -945,8 +1057,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       if (tasks.isEmpty)
                         Padding(
                           padding: const EdgeInsets.only(top: 20),
+                          // U-1（v3.2.7 审计）：空态旧文案是「当天没有到期任务」，
+                          // 而「到期」这个词已被 U-3 从标题里移除——对只有循环
+                          // 任务、没有截止日期的日子会把用户再引向「到期」口径。
                           child: Center(
-                              child: Text('当天没有到期任务',
+                              child: Text('当天没有任务',
                                   style: TextStyle(color: ext.meta))),
                         )
                       else
@@ -993,10 +1108,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                         // doneDates）；旧实现对重复任务也走 toggleDone，
                                         // 固定用 now() 写完成记录 → 完成历史 / 今日完成 /
                                         // 提醒全错位。非重复任务保持原地提前勾选记今天。
+                                        // P2-3（v3.2.7 审计）：回调 context 必须是
+                                        // **弹层内**的 `ctx2`——旧实现传的是页面
+                                        // context，`showUndoSnackBar` 找不到弹层宿主，
+                                        // 撤销条 / 失败提示落到被遮住的根 Scaffold。
                                         onChanged: (v) => t.isRepeating
                                             ? toggleOccurrenceDoneWithUndo(
-                                                context, p, t, date)
-                                            : toggleDoneWithUndo(context, p, t),
+                                                ctx2, p, t, date)
+                                            : toggleDoneWithUndo(ctx2, p, t),
                                       ),
                                     ),
                                     const SizedBox(width: 10),
@@ -1056,7 +1175,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 ),
               ],
             );
-          },
+            },
+          ),
         ),
       ),
     );
@@ -1094,8 +1214,16 @@ List<Task> _dueTasksOn(TaskProvider provider, DateTime date) {
 /// 任务」在中间日此前照常出现，与到期列表的 P2-11 过滤口径矛盾。非循环日
 /// 的中间日不在 skipDates 内，区间显示不受影响（保守过滤，不破坏现有
 /// 非暂停区间的展示）。
+///
+/// P2-1（v3.2.7 审计）：**已被到期列表收录的同一任务不再重复出现在区间列表**。
+/// v3.2.7 让 `tasksDueOn` 对重复任务一律按 `repeatsOn` 判定后，一条「每天」且
+/// `startDate < dueDate` 的任务会在区间内每个循环日同时命中「到期」与「跨天」
+/// 两条列表：月格渲染两条同名任务条、弹层列出两行两个勾选框、计划占时翻倍
+/// （60 分钟的任务被计成 120）。这里按 id 排除，`calendarTasksOnDay` 的拼接天然无重复。
 List<Task> _spanTasksOn(TaskProvider provider, DateTime date) {
   final day = DateTime(date.year, date.month, date.day);
+  // 当天到期（含当天循环）的 id 集合——它们由 [_dueTasksOn] 负责，不再重复。
+  final dueIds = _dueTasksOn(provider, day).map((t) => t.id).toSet();
   final span = provider.tasks
       .where((t) {
         if (t.deletedAt != null || t.dueDate == null || t.startDate == null) {
@@ -1103,6 +1231,7 @@ List<Task> _spanTasksOn(TaskProvider provider, DateTime date) {
         }
         if (!_isSpanTask(t)) return false;
         if (Task.isSameDay(t.dueDate!, day)) return false; // 截止日已在 due 列表
+        if (dueIds.contains(t.id)) return false; // P2-1：当天循环日已在 due 列表
         // P3-13：该日被显式跳过（含暂停窗口内的循环日）→ 不显示。
         if (t.isRepeating && t.skipDates.contains(Task.ymdKey(day))) {
           return false;
@@ -1119,8 +1248,20 @@ List<Task> _spanTasksOn(TaskProvider provider, DateTime date) {
 }
 
 /// T2-1 / T2-2：日历某天应展示的任务 = 当天到期（[P2-11 过滤]）+ 跨天区间。
-List<Task> _tasksOnDay(TaskProvider provider, DateTime date) =>
-    [..._dueTasksOn(provider, date), ..._spanTasksOn(provider, date)];
+///
+/// P2-1（v3.2.7 审计）：按 id 去重（到期优先）——[`_spanTasksOn`] 已排除当期
+/// 到期 id，这里再加一道兜底，保证月格 / 周列 / 日期弹层三个消费点永远一致。
+List<Task> calendarTasksOnDay(TaskProvider provider, DateTime date) {
+  final out = <Task>[];
+  final seen = <String>{};
+  for (final t in _dueTasksOn(provider, date)) {
+    if (seen.add(t.id)) out.add(t);
+  }
+  for (final t in _spanTasksOn(provider, date)) {
+    if (seen.add(t.id)) out.add(t);
+  }
+  return out;
+}
 
 /// P2-8 / P2-9（v2.9.9 审计）：当日「计划占时」合计（单一口径，月视图 /
 /// 周视图 / 日期弹层共用）。顶层纯函数（provider + date → 结果），可不经
@@ -1137,15 +1278,21 @@ List<Task> _tasksOnDay(TaskProvider provider, DateTime date) =>
 /// `estimateMinutes ?? kDefaultEstimateMinutes` 在「预估=0」（UI 不可产生，
 /// 仅手改备份 / iCal 可达）时计 0，而排程侧 hasEstimate（>0 才有效）计 30，
 /// 两处「计划占时」在病态数据上仍不可比。统一改走 [Task.hasEstimate]。
+///
+/// P2-1（v3.2.7 审计）：按 id 去重——重复 + 跨天任务此前在「到期」与「区间
+/// 首日」两条分支各计一次（60 分钟变 120），并补 `counted` 兜底。
 int planMinutesOn(TaskProvider provider, DateTime date) {
   final day = DateTime(date.year, date.month, date.day);
   var total = 0;
+  final counted = <String>{};
   for (final t in _dueTasksOn(provider, day)) {
     if (t.done) continue;
+    if (!counted.add(t.id)) continue;
     total += t.hasEstimate ? t.estimateMinutes! : kDefaultEstimateMinutes;
   }
   for (final t in _spanTasksOn(provider, day)) {
     if (t.done) continue;
+    if (!counted.add(t.id)) continue;
     final s0 =
         DateTime(t.startDate!.year, t.startDate!.month, t.startDate!.day);
     if (s0 != day) continue; // P2-9：只在区间首日计入完整预估
@@ -1248,13 +1395,74 @@ String calendarRowSubtitle(Task task) {
 /// 抽成顶层函数是为了让「仅开始时间」这条新分支能被直接单测（widget 测试需要
 /// 整个 CalendarScreen 的 Provider 环境）。
 /// P3-3（v3.2.6 审计）：②③④ 三态收进 [calendarTimeLabel]，与日期弹层共用。
-String calendarChipTimeLabel(Task task) {
+///
+/// U-3（v3.2.7 审计）：跨天 + 重复任务在**循环日**改为展示「当天这次循环」的
+/// 时刻，而不是整段原始日期带——「12/18-12/20」在 12/19 这一天读起来像另一条
+/// 任务，与 P2-1 的去重叠加后同一天会出现两条一模一样的日期带。
+String calendarChipTimeLabel(Task task, {DateTime? day}) {
   if (_isSpanTask(task)) {
+    if (task.isRepeating && day != null && task.repeatsOn(day)) {
+      if (_hasTime(task.startDate)) {
+        return '${DateFormat('HH:mm').format(task.startDate!)} 起';
+      }
+      return '循环';
+    }
     final s = task.startDate!;
     final d0 = task.dueDate!;
     return '${s.month}/${s.day}-${d0.month}/${d0.day}';
   }
   return calendarTimeLabel(task);
+}
+
+/// 日历任务条的完成态（P2-2，v3.2.7 审计）：与日期弹层勾选框同源。
+///
+/// - 重复任务读**该日** occurrence（[Task.isDoneOn]）——任务级 `done` 只在
+///   今天被标记完成时才同步，用它渲染未来日期会让整月划删除线；反向地，
+///   未来日勾选不改任务级 `done`，用它渲染则看不出完成。
+/// - 一次性任务仍读任务级 [Task.done]（没有 occurrence 概念）。
+/// - [day] 为空（调用方没传）时退回任务级 `done`，与旧行为一致。
+bool calendarChipDoneOn(Task task, DateTime? day) {
+  if (day == null || !task.isRepeating) return task.done;
+  return task.isDoneOn(day);
+}
+
+/// 月格任务条的展示顺序（U-2，v3.2.7 审计）：**一次性任务在前、重复任务在后**。
+///
+/// v3.2.7 让带 `dueDate` 的每日重复任务出现在本月每个未来日，一个「每天」任务
+/// 就会占满每格两个条位（`take(maxChips)`），真实的一次性安排被挤进 `+N`。
+/// 分区保留各自内部顺序（不使用不稳定排序），行为可预测。
+List<Task> monthCellOrderedTasks(List<Task> tasks) => [
+      ...tasks.where((t) => !t.isRepeating),
+      ...tasks.where((t) => t.isRepeating),
+    ];
+
+/// 月格格内字号上限（P2-4，v3.2.7 审计）。
+///
+/// 月格只有 1/7 屏宽（360dp 上约 42dp），textScale 2.0 时日期数字 + 任务条 +
+/// 计划占时在物理上放不下——即使把格子撑高也会横向溢出。密集数据表格按固定
+/// 上限渲染是标准做法（不改变页面其它区域与其余日历视图的字号）。
+const double kMonthCellMaxScale = 1.2;
+
+/// 月格高度（P2-4，v3.2.7 审计）。
+///
+/// 默认字号沿用旧「正方形格子」（= 格宽），布局零变化；大字号下按内容原文
+/// 高度增长——`GridView` 给子项的是紧约束，格子高度不跟着 `textScale` 长，
+/// 内部的日期数字 + 任务条 + 计划占时行就会纵向溢出（2.0 时逐格 3.3px）。
+/// 计算与格内实际生效的字号同源（[kMonthCellMaxScale] 封顶后的系数）。
+double monthCellExtent(BuildContext context, double cellWidth) {
+  final raw = MediaQuery.of(context).textScaler.scale(1);
+  if (raw <= 1) return cellWidth;
+  final scale = raw > kMonthCellMaxScale ? kMonthCellMaxScale : raw;
+  // 日期数字行（12px）+ 2 + 1 条任务条（10px 文字 + 上下 2px 内边距 + 2px 外边距）
+  // + 「+N」行（10px 文字 + 1px 上间距）+ 计划占时行（10px 文字 + 1px 上间距）
+  // + 格子上下内边距 5px。行高统一按 1.5 倍行距估算（中文字体的实际行距）。
+  final need = 12 * scale * 1.5 +
+      2 +
+      (10 * scale * 1.5 + 6) +
+      (10 * scale * 1.5 + 4) +
+      (10 * scale * 1.5 + 4) +
+      6;
+  return need > cellWidth ? need : cellWidth;
 }
 
 /// 完成数 → 热力等级（0~4）。

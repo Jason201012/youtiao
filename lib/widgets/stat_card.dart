@@ -41,17 +41,10 @@ class StatCard extends StatelessWidget {
         // 有限降字号」：`scaleDown` 放得下时逐像素等于原字号（不撤销系统字号），
         // 放不下才按比例缩小，数字永远完整可读且不会出现黄黑条纹；标签字号
         // 不受数值缩放影响。
-        FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Text(
-            value,
-            maxLines: 1,
-            softWrap: false,
-            style: TextStyle(
-                fontSize: 24, fontWeight: FontWeight.bold, color: valueColor),
-          ),
-        ),
+        //
+        // P3-3（v3.2.7 审计）：抽成 [KpiValueText]——今日核心四格此前仍是
+        // `maxLines:1 + ellipsis`，同一轮修复只推广到统计卡。
+        KpiValueText(value: value, color: valueColor),
         const SizedBox(height: 3),
         Text(
           label,
@@ -122,8 +115,43 @@ class StatCard extends StatelessWidget {
   }
 }
 
-/// 2 列指标卡网格（周报 / 月报的 4 连指标）。
+/// KPI 数值文本（P3-3，v3.2.7 审计）：**「放不下才降字号」的唯一实现**。
 ///
+/// 旧口径分裂成两套：[StatCard] 用 `FittedBox(scaleDown)`，今日核心四格用
+/// `maxLines: 1 + ellipsis`——320dp × textScale 2.0 下「100/100」被截成
+/// 「100/1…」，KPI 信息直接丢失。抽成共享组件后两处同源：
+/// 放得下时逐像素等于用户字号（不撤销无障碍设置），只在放不下时按比例缩小，
+/// 数字永远完整可读，也不会出现黄黑条纹。
+class KpiValueText extends StatelessWidget {
+  final String value;
+  final Color color;
+  final double fontSize;
+  final FontWeight fontWeight;
+  const KpiValueText({
+    super.key,
+    required this.value,
+    required this.color,
+    this.fontSize = 24,
+    this.fontWeight = FontWeight.bold,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerLeft,
+      child: Text(
+        value,
+        maxLines: 1,
+        softWrap: false,
+        style:
+            TextStyle(fontSize: fontSize, fontWeight: fontWeight, color: color),
+      ),
+    );
+  }
+}
+
+/// 2 列指标卡网格（周报 / 月报的 4 连指标）。
 /// P2-1（v3.2.5 审计）：旧实现各处直接写 `GridView.count(childAspectRatio: 1.7)`，
 /// 固定宽高比在 `GridView` 的紧约束下会压扁卡片内容（大字体溢出）。这里收成
 /// 唯一实现：格子高度由 [StatCard.gridCellExtent] 计算，消费者只提供卡片列表。

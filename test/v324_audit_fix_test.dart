@@ -412,8 +412,16 @@ void main() {
           ),
         ),
       ));
+      // P3-3（v3.2.7 审计）改口径：今日核心格的数值也改走 `KpiValueText`
+      // （`FittedBox(scaleDown)`），与看板统计卡同源——判据从「不能有 FittedBox」
+      // 改为「文字未被截断」：放得下时缩放比 = 1.0，只在极端窄格降字号。
       expect(find.ancestor(of: find.text('85'), matching: find.byType(FittedBox)),
-          findsNothing);
+          findsWidgets);
+      expect(
+          tester
+              .renderObject<RenderParagraph>(find.text('85'))
+              .didExceedMaxLines,
+          isFalse);
       expect(tester.takeException(), isNull);
     });
   });

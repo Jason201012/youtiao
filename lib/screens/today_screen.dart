@@ -23,6 +23,8 @@ import 'package:todolist/widgets/top_app_bar.dart';
 import 'package:todolist/services/app_nav.dart';
 import 'package:todolist/services/schedule_advisor.dart';
 import 'package:todolist/widgets/review_card.dart';
+// P3-3（v3.2.7 审计）：今日核心格 KPI 与看板统计卡共用「放不下才降字号」实现。
+import 'package:todolist/widgets/stat_card.dart' show KpiValueText;
 import 'package:todolist/widgets/task_toggle_undo.dart';
 import 'package:todolist/widgets/today_share_sheet.dart';
 
@@ -221,17 +223,14 @@ class TodayCoreGrid extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.center,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      it.value,
-                      maxLines: 1,
-                      // P3-3（v3.2.5 审计）：与 StatCard 同口径——大字体 + 窄格
-                      // （如「100/100」）此前无 overflow 会被硬裁成残字。
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                        color: accent,
-                      ),
+                    // P3-3（v3.2.7 审计）：与 [StatCard] 同源——此处此前是
+                    // `maxLines: 1 + ellipsis`，320dp × textScale 2.0 下「100/100」
+                    // 被截成「100/1…」，KPI 信息丢失。改为共享 [KpiValueText]：
+                    // 放得下时按用户字号原样渲染，放不下才按比例缩小。
+                    KpiValueText(
+                      value: it.value,
+                      fontSize: 20,
+                      color: accent,
                     ),
                     const SizedBox(height: 2),
                     Text(

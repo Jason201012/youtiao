@@ -131,16 +131,22 @@ Future<bool> consumeUndoWrite(
 ///   [showTaskPersistFailedHint] 并返回 true——旧实现经 restoreTaskSnapshot
 ///   的「存在语义」走到这里会弹「撤销已失效」，把实际已生效的撤销误报为
 ///   失效（P3-1，v3.0.6 审计同款错位）。
+/// [keepSnooze]：P3-2（v3.2.7 审计）——occurrence-only 的撤销（未来循环日勾选）
+/// 必须与 [TaskProvider.markOccurrenceDone] 的 `cancelCurrent: false` 同口径：
+/// 未来日操作不波及今天。旧实现撤销走整体快照安装，无条件撤 snooze 段，于是
+/// 「标记明天完成 → 10 秒内撤销」会把今天已挂的「稍后提醒」静默撤掉且不重建。
 UndoAction taskUndoAction(
   BuildContext context,
   TaskProvider provider,
-  List<Task> snapshots,
-) {
+  List<Task> snapshots, {
+  bool keepSnooze = false,
+}) {
   return () async {
     var ok = true;
     var notSaved = false;
     for (final s in snapshots) {
-      final r = await provider.restoreTaskSnapshotPersisted(s);
+      final r =
+          await provider.restoreTaskSnapshotPersisted(s, keepSnooze: keepSnooze);
       if (!r) {
         if (provider.byId(s.id) == null) {
           ok = false; // 任务已删：真失效
@@ -225,9 +231,12 @@ Future<void> toggleOccurrenceDoneWithUndo(
   }
   final title = task.title.isEmpty ? '(无标题)' : task.title;
   final md = '${d.month}/${d.day}';
+  final today = DateTime.now();
+  final isToday = d.year == today.year && d.month == today.month && d.day == today.day;
   showUndoSnackBar(
     context,
     content: undoContent(wasDone ? '已取消「$title」$md 的完成' : '已完成「$title」($md)'),
-    onUndo: taskUndoAction(context, provider, [task]),
+    // P3-2（v3.2.7 审计）：未来日的撤销保留今天的 snooze / 确认条。
+    onUndo: taskUndoAction(context, provider, [task], keepSnooze: !isToday),
   );
 }
