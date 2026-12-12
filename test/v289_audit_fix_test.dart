@@ -301,11 +301,16 @@ void main() {
       ));
       await tester.pumpAndSettle();
 
-      expect(find.text('每日打卡'), findsOneWidget);
+      // P3-2（v3.2.6 审计）改口径：带 dueDate 的重复任务不再只出现在 dueDate
+      // 那一个占位日，而是按 repeatsOn 出现在本月每个循环日（与今日列表 /
+      // 小组件的 isTaskEventOn 同源）。「每天」任务因此在本月出现多次，
+      // 断言从 findsOneWidget 改为 findsWidgets，长按取第一条。
+      expect(find.text('每日打卡'), findsWidgets,
+          reason: '重复任务按循环日出现在本月每一天（v3.2.6 起与今日列表同源）');
       expect(find.byType(LongPressDraggable<Task>), findsNothing,
           reason: '重复任务的 dueDate 只是占位，拖拽改期是「假成功」，须禁用');
 
-      await tester.longPress(find.text('每日打卡'));
+      await tester.longPress(find.text('每日打卡').first);
       await tester.pumpAndSettle();
 
       expect(find.text('重复任务不支持拖拽改期，请在详情页使用「仅此一次改期」'),

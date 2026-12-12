@@ -211,8 +211,14 @@ class TodayCoreGrid extends StatelessWidget {
                 ),
                 // U-A：去掉 FittedBox——大字体时由上面的 childAspectRatio
                 // 让格子变高，文字按用户设定的 scale 原样渲染。
+                // U-1（v3.2.6 审计）：去掉 FittedBox 时顺带丢了它原有的
+                // `alignment: centerLeft`——`Column(mainAxisSize: min)` 在
+                // GridView 的紧高度约束下被撑满，默认 `mainAxisAlignment.start`
+                // 让内容从「垂直居中」变成贴顶（默认字号也会上移约 6px，
+                // 与卡片内边距不对称）。显式 center，恢复旧版垂直居中。
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(

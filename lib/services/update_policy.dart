@@ -171,8 +171,12 @@ class UpdatePolicy {
   }
 
   /// 基础校验：必须是 https、长度受限、主机在白名单内、端口为 443（缺省）。
+  ///
+  /// P3-1（v3.2.6 审计）：这里再前置一道路径净化——所有走白名单的 URL
+  /// （APK 首跳 / 重定向逐跳 / release 页）都先过 [_hasUnsafePath]。
   static bool _isHttpsAllowedHost(String url) {
     if (url.isEmpty || url.length > maxUrlChars) return false;
+    if (_hasUnsafePath(url)) return false;
     final uri = Uri.tryParse(url);
     if (uri == null || uri.scheme != 'https') return false;
     // P3-2（v2.8.6 审计）：白名单此前只比较主机名不带端口，
@@ -182,6 +186,65 @@ class UpdatePolicy {
     // （Uri.port 在未显式写端口时按 scheme 返回 443，显式 :443 也放行）。
     if (uri.port != 443) return false;
     return isAllowedHost(uri.host);
+  }
+
+  /// 路径是否含「跳段」形态（P3-1，v3.2.6 审计）。
+  ///
+  /// 旧实现的「历史精确前缀」分支在**任何结构校验之前**直接 `startsWith` 放行，
+  /// 只额外要求末段以 `.apk` 结尾，于是下列两条都命中前缀（报告探针实测均为 true）：
+  /// - `.../releases/download/../../../attacker/repo/raw/v1/x.apk`
+  /// - `.../releases/download/..%2f..%2fattacker/repo/raw/x.apk`
+  /// [isAllowedRedirectTarget] 的 `/jason1012/` 前缀同理。主机仍被锁在 gitee.com、
+  /// 清单还须过 ECDSA 验签、下载后还要过 `apkSha256`，故这是**纵深防御缺口**而非
+  /// 可直接利用的漏洞；但 `isAllowedApkUrl` 的承诺是「锁定 owner + repo + 路径」，
+  /// 只在新仓模式分支成立并不够。这里把前缀列表退回「兼容别名」，统一先做结构净化。
+  ///
+  /// ⚠️ 必须检查**原始字符串里的路径**：`Uri.parse` 会按 RFC 3986 消解 `.` / `..`
+  /// 段（`.../download/../../../attacker/x.apk` 解析后 path 已是 `/jason1012/attacker/x.apk`），
+  /// 读 `uri.path` 等于把穿越痕迹提前抹掉——首版实现正是因此漏判。
+  ///
+  /// 拒绝形态：`.` / `..` 段、中间空段（`//`）、段内解码后含 `/` 或 `\`（`%2f`
+  /// `%5c` `%2e%2e` 等）、反斜杠、NUL。末尾单个斜杠与百分号编码的普通字符
+  /// （如中文附件名）放行——Gitee 附件的真实 302 落点不能被误杀。
+  static bool _hasUnsafePath(String url) {
+    final raw = _rawPathOf(url);
+    if (raw == null) return true;
+    if (raw.isEmpty) return false;
+    if (raw.contains('\\') || raw.contains('\u0000')) return true;
+    final segs = raw.split('/');
+    for (var i = 0; i < segs.length; i++) {
+      final s = segs[i];
+      if (s.isEmpty) {
+        // 允许开头的根斜杠与唯一的结尾斜杠，其余空段即 `//`。
+        final root = i == 0;
+        final trailing = i == segs.length - 1 && i > 0;
+        if (root || trailing) continue;
+        return true;
+      }
+      String dec;
+      try {
+        dec = Uri.decodeComponent(s);
+      } catch (_) {
+        return true; // 非法百分号编码
+      }
+      if (dec == '.' || dec == '..') return true;
+      if (dec.contains('/') || dec.contains('\\')) return true;
+      if (dec.contains('\u0000')) return true;
+    }
+    return false;
+  }
+
+  /// 取 URL **原始**（未归一化）路径部分：`scheme://authority` 之后、`?` / `#` 之前。
+  /// 无法识别 scheme://authority 形态时返回 null（调用方按不安全处理）。
+  static String? _rawPathOf(String url) {
+    final i = url.indexOf('://');
+    if (i <= 0) return null;
+    var rest = url.substring(i + 3);
+    final q = rest.indexOf(RegExp(r'[?#]'));
+    if (q >= 0) rest = rest.substring(0, q);
+    final slash = rest.indexOf('/');
+    if (slash < 0) return ''; // 只有主机，无路径
+    return rest.substring(slash);
   }
 
   /// APK 直链（首跳）是否允许：在主机白名单之上，额外要求落在作者发布仓的
@@ -253,6 +316,13 @@ class UpdatePolicy {
     return false;
   }
 
+  /// 前缀是否真的「按路径段」命中：等于前缀本身，或以前缀 + `/` 开头。
+  ///
+  /// P3-1（v3.2.6 审计）：`'.../releasesXYZ'.startsWith('.../releases')` 为真，
+  /// 于是作者账号下任意「releases 打头」的仓名都能冒充发布页。按段边界比较即可。
+  static bool _matchesPathPrefix(String url, String prefix) =>
+      url == prefix || url.startsWith('$prefix/');
+
   /// 主机是否属于 gitee 系（`gitee.com` 或其子域，如 `foruda.gitee.com`）。
   static bool _isGiteeHost(String host) {
     final h = host.toLowerCase();
@@ -266,7 +336,10 @@ class UpdatePolicy {
   /// 防止投毒清单把「浏览器下载」变成钓鱼外跳。
   static bool isAllowedReleaseUrl(String url) {
     if (!_isHttpsAllowedHost(url)) return false;
-    if (releaseUrlPrefixes.any(url.startsWith)) return true;
+    // P3-1（v3.2.6 审计）：旧实现 `startsWith(prefix)` 让 `.../releasesXYZ/tag/v1`
+    // 命中 `.../releases` 前缀（报告探针 RELEASE_TYPO = true）；改为「等于前缀」
+    // 或「前缀 + /」才算命中，前缀列表仍保留为历史兼容。
+    if (releaseUrlPrefixes.any((p) => _matchesPathPrefix(url, p))) return true;
     final uri = Uri.tryParse(url);
     if (uri == null || uri.host != 'gitee.com') return false;
     final seg = uri.pathSegments;

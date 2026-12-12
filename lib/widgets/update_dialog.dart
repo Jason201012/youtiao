@@ -39,8 +39,14 @@ class UpdateDialog {
                   Text(displayNotes, style: const TextStyle(fontSize: 14)),
                   const SizedBox(height: 12),
                 ],
-                Text('将升级到 v${info.version}',
-                    style: TextStyle(fontSize: 12, color: Theme.of(ctx).hintColor)),
+                // U-2（v3.2.6 审计）：无可用直链时按钮已是「手动下载」，正文却仍
+                // 承诺「将升级到 vX」，与随后「无法应用内更新」的说明互相矛盾。
+                Text(
+                  noApkUrl
+                      ? '可前往发布页手动下载 v${info.version} 安装包'
+                      : '将升级到 v${info.version}',
+                  style: TextStyle(fontSize: 12, color: Theme.of(ctx).hintColor),
+                ),
               ],
             ),
           ),

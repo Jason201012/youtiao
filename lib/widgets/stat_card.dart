@@ -34,15 +34,23 @@ class StatCard extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          value,
-          maxLines: 1,
-          // P3-3（v3.2.5 审计）：数值文本此前只有 maxLines 无 overflow，
-          // 大字体 + 窄格（如「100/100」「1234」）会被硬裁切成半个数字。
-          // 让其在极端约束下退化省略号，至少不出现残字。
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-              fontSize: 24, fontWeight: FontWeight.bold, color: valueColor),
+        // P3-4（v3.2.6 审计）：v3.2.5 给数值加了 ellipsis 只是把「半截数字」
+        // 换成「1…」——看板三张统计卡在 `Row + Expanded` 下每张约 1/3 宽，
+        // 320–360dp、textScale 2.0 时数值可用宽度约 60–75dp，而 48px 的「100」
+        // 需 85–90dp，KPI 的信息被省略号直接吃掉。现改为「只在放不下时对数值
+        // 有限降字号」：`scaleDown` 放得下时逐像素等于原字号（不撤销系统字号），
+        // 放不下才按比例缩小，数字永远完整可读且不会出现黄黑条纹；标签字号
+        // 不受数值缩放影响。
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Text(
+            value,
+            maxLines: 1,
+            softWrap: false,
+            style: TextStyle(
+                fontSize: 24, fontWeight: FontWeight.bold, color: valueColor),
+          ),
         ),
         const SizedBox(height: 3),
         Text(

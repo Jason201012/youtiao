@@ -3889,17 +3889,26 @@ class TaskProvider extends ChangeNotifier {
   /// 任务被清除截止后会在**全部历史月份**的每一天出现，并把历史日期的
   /// 「计划占时」重新计入。Task 模型没有 createdAt，无法精确回到创建日，
   /// 故以「当前日」为下界：清除截止后从今天起继续可见，不回填历史。
+  ///
+  /// P3-2（v3.2.6 审计）：**重复任务一律按循环规则判定**，`dueDate` 只作排序 /
+  /// 展示时刻。旧实现对「带 dueDate 的重复任务」只做日期相等，于是同一条「每天」
+  /// 任务会出现两套口径：
+  /// - 有 dueDate（旧数据占位，或「一次性任务 → 编辑改成重复」保留了原截止日）
+  ///   → 日历只在那一个占位日出现一次，之后每个循环日都不显示、计划占时只算一天；
+  /// - 无 dueDate → 从今天起每个循环日都显示。
+  /// 而 [isTaskEventOn]（今日列表 / 看板 / 小组件）本就在 dueDate 不匹配时继续走
+  /// `repeatsOn`，两边对「今天有没有它」给出相反答案，用户会认为日历漏任务。
+  /// 现统一为与 [isTaskEventOn] 同源；下界仍保留（v3.2.5 的「不回填历史」结论
+  /// 不倒退，重复任务的完成历史由 doneDates / 热力图单独呈现）。
   List<Task> tasksDueOn(DateTime day) {
     final d = _dateOnly(day);
     final today = _dateOnly(DateTime.now());
     final list = _tasks.where((t) {
-      if (t.deletedAt == null && t.dueDate != null) {
-        return _dateOnly(t.dueDate!) == d;
+      if (t.deletedAt != null) {
+        return false;
       }
-      return t.deletedAt == null &&
-          t.isRepeating &&
-          !d.isBefore(today) &&
-          t.repeatsOn(d);
+      if (t.isRepeating) return !d.isBefore(today) && t.repeatsOn(d);
+      return t.dueDate != null && _dateOnly(t.dueDate!) == d;
     }).toList();
     // 无 dueDate 的重复任务没有可比较的时刻，统一排在当天有时刻的任务之后。
     list.sort((a, b) {

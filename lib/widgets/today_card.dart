@@ -42,55 +42,66 @@ class TodayCard extends StatelessWidget {
           // 周日」在 1.3 就已接近可用宽度）。改为 [Wrap] + spaceBetween：
           // 放得下时仍是「左标题 / 右入口」，放不下时右侧入口整段换到下一行，
           // 而不是把文字压成黄黑条纹；日期本身在 Row 内可省略号收缩。
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.end,
-            runSpacing: 4,
-            spacing: 8,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    '今日',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                      color: onBg,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      today.dateLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+          //
+          // P2-1（v3.2.6 审计）：上一版漏了「Wrap 只占内容宽」——[Wrap] 的宽度由
+          // 最大 run 决定，处在 `Column(crossAxisAlignment: start)` 的松约束里不会
+          // 撑满卡片，`spaceBetween` 的可用空白 = 自身宽 − run 宽 = 0，右侧入口
+          // 退化成紧贴日期（默认字号实测入口右缘 260dp / 卡片内缘 336dp，
+          // 空出 91.75dp）。这里用 `SizedBox(width: double.infinity)` 把 Wrap 撑到
+          // 卡片内宽，单 run 时 spaceBetween 才真的有空间可分配；两 run 时第二行
+          // 仍只有入口一个子项，按 start 落位，与「放不下就换行」的承诺一致。
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.end,
+              runSpacing: 4,
+              spacing: 8,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      '今日',
                       style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: ext.meta,
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                        color: onBg,
                       ),
                     ),
-                  ),
-                ],
-              ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    '查看今日安排',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: accent,
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        today.dateLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: ext.meta,
+                        ),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 2),
-                  Icon(Symbols.arrow_forward_ios, size: 12, color: accent),
-                ],
-              ),
-            ],
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '查看今日安排',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: accent,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(Symbols.arrow_forward_ios, size: 12, color: accent),
+                  ],
+                ),
+              ],
+            ),
           ),
           SizedBox(height: 12, child: Divider(color: ext.track, height: 1, thickness: 1)),
           const SizedBox(height: 14),

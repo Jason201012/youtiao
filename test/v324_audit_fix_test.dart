@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -365,8 +366,15 @@ void main() {
       expect(tester.getSize(cards.at(2)).height, h0);
       expect(h0, greaterThan(76),
           reason: '大字体下卡片应变高，而不是把文字缩回默认字号');
-      expect(find.ancestor(of: find.text('12'), matching: find.byType(FittedBox)),
-          findsNothing);
+      // P3-4（v3.2.6 审计）改口径：数值现在包了一层 `FittedBox(scaleDown)`，
+      // 但**放得下时缩放比 = 1.0**（只在极端窄格降字号，替代 v3.2.5 的省略号）。
+      // 判据从「不能有 FittedBox」改为「文字仍按 2.0 放大且未被截断」：
+      // 48px 字号的单行高度约 56dp，被整体缩回默认字号时会掉到 28dp 以下。
+      final valuePara = tester.renderObject<RenderParagraph>(find.text('12'));
+      expect(valuePara.size.height, greaterThan(44),
+          reason: '数值仍按用户字号渲染（U-A 的原意）；'
+              'scaleDown 只在内容放不下时才生效');
+      expect(valuePara.didExceedMaxLines, isFalse);
       expect(tester.takeException(), isNull);
     });
 

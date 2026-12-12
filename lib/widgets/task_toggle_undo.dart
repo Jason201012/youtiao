@@ -185,3 +185,49 @@ Future<void> toggleDoneWithUndo(
     onUndo: taskUndoAction(context, provider, [task]),
   );
 }
+
+/// P2-2（v3.2.6 审计）：按**目标日**切换循环日完成态并弹 10 秒撤销提示。
+///
+/// 日历日期弹层此前对每条任务一律调 [toggleDoneWithUndo] → `toggleDone(id)`，
+/// 而 `toggleDone` 固定用 `DateTime.now()` 写 `completedAt` / `doneDates`，
+/// **不接受目标日期**：在「未来循环日」勾选一条重复任务时，完成记录写到**今天**、
+/// 任务级 `status=done`（于是该日期之后所有日期都显示已勾选，直到午夜重置），
+/// 还可能按「已完成」把今天尚未响的重复提醒跳过。v3.2.6 起无截止的重复任务会
+/// 出现在每个未来循环日，这条路径从边缘场景变成主路径。
+///
+/// 这里对重复任务改用按天写入的唯一入口：
+/// - 勾选 → [TaskProvider.markOccurrenceDone]（只把该日记入 `doneDates`，
+///   仅当该日就是今天才同步 `status` / `completedAt`）；
+/// - 取消 → [TaskProvider.unmarkOccurrenceDone]（只移除该日记录）。
+/// 撤销仍走整体快照回滚 [taskUndoAction]，与 [toggleDoneWithUndo] 同构；
+/// [task] 必须是**勾选前**的对象。
+///
+/// 非重复任务继续用 [toggleDoneWithUndo]（提前勾选记今天合理，且一次性任务
+/// 没有 occurrence 概念）。
+Future<void> toggleOccurrenceDoneWithUndo(
+  BuildContext context,
+  TaskProvider provider,
+  Task task,
+  DateTime day,
+) async {
+  final d = DateTime(day.year, day.month, day.day);
+  final wasDone = task.isDoneOn(d);
+  final ok = wasDone
+      ? await provider.unmarkOccurrenceDone(task.id, d)
+      : await provider.markOccurrenceDone(task.id, d);
+  if (!context.mounted) return;
+  if (!ok) {
+    if (provider.byId(task.id) == null) {
+      showTaskMissingHint(context);
+    } else {
+      showTaskPersistFailedHint(context, provider: provider);
+    }
+  }
+  final title = task.title.isEmpty ? '(无标题)' : task.title;
+  final md = '${d.month}/${d.day}';
+  showUndoSnackBar(
+    context,
+    content: undoContent(wasDone ? '已取消「$title」$md 的完成' : '已完成「$title」($md)'),
+    onUndo: taskUndoAction(context, provider, [task]),
+  );
+}

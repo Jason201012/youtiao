@@ -887,6 +887,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
             final tasks = _tasksOnDay(p, date);
             // P3-9（v2.9.9 审计）：计数拆开——旧文案「到期 N 个」把跨天任务一并
             // 计入（把「覆盖到当天」说成「当天到期」）；同时补当日计划占时合计。
+            //
+            // U-3（v3.2.6 审计）：`_dueTasksOn` 自 v3.2.5 起还包含「无截止、当天
+            // 循环」的任务，于是「到期 N 个」会把根本没有截止日期的循环任务算成
+            // 「到期」，而跨天任务又被排除在外，标题与列表条数三处口径互不自洽。
+            // 现按「当天 N 个」陈述真实条数，跨天段仍单列（跨天任务在当天只是被
+            // 区间覆盖，不是「到期」）。
             final dueCount = _dueTasksOn(p, date).length;
             final spanCount = tasks.length - dueCount;
             final planMin = planMinutesOn(p, date);
@@ -914,9 +920,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                               color: onBg)),
                       const SizedBox(width: 8),
                       Text(
-                        spanCount > 0
-                            ? '到期 $dueCount 个 · 另有跨天 $spanCount 段'
-                            : '到期 $dueCount 个',
+                        calendarDayCountLabel(tasks.length, spanCount),
                         // U7：用 ext.meta 替代硬编码的 lightMeta，否则暗色
                         // 模式下「M 月 d 日」旁的次要文本仍是浅灰、读不清。
                         style: TextStyle(fontSize: 13, color: ext.meta),
@@ -974,12 +978,25 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                       width: 22,
                                       height: 22,
                                       child: Checkbox(
-                                        value: t.done,
+                                        // P2-2（v3.2.6 审计）：重复任务的勾选态必须
+                                        // 按**被点击的那一天**读——旧实现读任务级
+                                        // `t.done`，于是「未来循环日勾了 12/20」会让
+                                        // 12/20 之后每一天都显示已勾选，直到午夜
+                                        // 重置（今天不是该任务的循环日时甚至跨多天
+                                        // 不复位）。见 [_sheetCheckboxDone]。
+                                        value: _sheetCheckboxDone(t, date),
                                         materialTapTargetSize:
                                             MaterialTapTargetSize.shrinkWrap,
                                         // T3-2（v2.9.2 功能增强）：勾选完成带 10 秒撤销。
-                                        onChanged: (v) =>
-                                            toggleDoneWithUndo(context, p, t),
+                                        // P2-2（v3.2.6 审计）：重复任务改走
+                                        // [toggleOccurrenceDoneWithUndo]（按目标日写
+                                        // doneDates）；旧实现对重复任务也走 toggleDone，
+                                        // 固定用 now() 写完成记录 → 完成历史 / 今日完成 /
+                                        // 提醒全错位。非重复任务保持原地提前勾选记今天。
+                                        onChanged: (v) => t.isRepeating
+                                            ? toggleOccurrenceDoneWithUndo(
+                                                context, p, t, date)
+                                            : toggleDoneWithUndo(context, p, t),
                                       ),
                                     ),
                                     const SizedBox(width: 10),
@@ -1002,7 +1019,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                                   fontSize: 15,
                                                   fontWeight: FontWeight.w600,
                                                   color: onBg,
-                                                  decoration: t.done
+                                                  decoration: _sheetCheckboxDone(
+                                                          t, date)
                                                       ? TextDecoration
                                                           .lineThrough
                                                       : null)),
@@ -1012,8 +1030,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                             // （00:00/23:59）不再显示「00:00」
                                             // 式时刻，与 P2-10 的 _hasTime 判据
                                             // 同源（月格/周视图口径一致）。
-                                            '${t.category.label}'
-                                            '${t.dueDate != null && _hasTime(t.dueDate) ? " · ${DateFormat("HH:mm").format(t.dueDate!)}" : ""}',
+                                            // P3-3（v3.2.6 审计）：时刻文案与任务条
+                                            // 收成同源函数——v3.2.5 只给任务条补了
+                                            // 「仅开始时间 → HH:mm 起」，弹层行副标题
+                                            // 仍只读 dueDate，同一条任务在月格显示
+                                            // 「14:00 起」、点进来却只剩分类。
+                                            calendarRowSubtitle(t),
                                             // U7：同上。
                                             style: TextStyle(
                                                 fontSize: 12, color: ext.meta),
@@ -1159,25 +1181,34 @@ String _planLabel(int mins) {
 /// （不判秒）。
 bool _hasTime(DateTime? d) => d != null && !dueIsPureDateForm(d);
 
-/// 日历任务条上的时间标签（T2-1 / T2-2 起，P3-2 v3.2.5 审计抽为顶层纯函数）。
+/// 日期弹层标题里的条数文案（U-3，v3.2.6 审计）。
 ///
-/// 四态：
-/// ① **跨天区间任务**：显示「起-止」日期带（M/d-M/d），一眼看出这是区间带的一段；
-/// ② **带时刻的截止**：有预估且未完成时显示「起-止」时刻（截止 − 预估 = 占用起点），
-///    周视图的轻量「时间网格」表达；否则只显示截止「HH:mm」；
-/// ③ **只有开始时刻**（P3-2，v3.2.5 审计）：显示「HH:mm 起」。清除截止后的重复任务
-///    靠 startDate 参与日历，旧实现只读 dueDate，时间标签整段消失——用户看到一条
-///    任务条却不知道它 14:00 开始；
-/// ④ 其余：空串（纯日期形态不带时刻，不显示多余信息）。
+/// 旧文案「到期 N 个」的两个前提都不成立：
+/// 1. `_dueTasksOn` 自 v3.2.5 起包含「无截止、当天循环」的任务——它们不是「到期」；
+/// 2. 跨天区间任务在当天只是被区间覆盖，被排除在 N 之外，于是「到期 1 个 ·
+///    另有跨天 1 段」与列表实际 2 条读起来像三条。
+/// 现按「当天 N 个（列表真实条数）」陈述，跨天段作为来源说明附后。
+String calendarDayCountLabel(int total, int spanCount) => spanCount > 0
+    ? '当天 $total 个 · 其中跨天 $spanCount 段'
+    : '当天 $total 个';
+
+/// 日期弹层的勾选态（P2-2，v3.2.6 审计）：
+/// - 重复任务按**被点击的那一天**读 [Task.isDoneOn]（与写入入口
+///   [TaskProvider.markOccurrenceDone] 按天落 `doneDates` 对称）；
+/// - 非重复任务沿用任务级 [Task.done]（一次性任务没有 occurrence 概念，且
+///   「提前勾选未来任务」本来就记在今天）。
+bool _sheetCheckboxDone(Task t, DateTime day) =>
+    t.isRepeating ? t.isDoneOn(day) : t.done;
+
+/// 日历「时刻」标签（不含跨天区间日期带）——月格 / 周视图任务条与日期弹层
+/// 行副标题的**单一真源**（P3-3，v3.2.6 审计）。
 ///
-/// 抽成顶层函数是为了让「仅开始时间」这条新分支能被直接单测（widget 测试需要
-/// 整个 CalendarScreen 的 Provider 环境）。
-String calendarChipTimeLabel(Task task) {
-  if (_isSpanTask(task)) {
-    final s = task.startDate!;
-    final d0 = task.dueDate!;
-    return '${s.month}/${s.day}-${d0.month}/${d0.day}';
-  }
+/// 三态：
+/// ① 带时刻的截止：有预估且未完成时显示「起-止」时刻（截止 − 预估 = 占用起点），
+///    否则只显示截止「HH:mm」；
+/// ② 只有开始时刻：显示「HH:mm 起」；
+/// ③ 其余：空串（纯日期形态不带时刻，不显示多余信息）。
+String calendarTimeLabel(Task task) {
   if (_hasTime(task.dueDate)) {
     final end = task.dueDate!;
     if (!task.done && task.hasEstimate) {
@@ -1191,6 +1222,39 @@ String calendarChipTimeLabel(Task task) {
     return '${DateFormat('HH:mm').format(task.startDate!)} 起';
   }
   return '';
+}
+
+/// 日期弹层行副标题：「分类 · 时刻」，时刻与任务条同源（[calendarTimeLabel]）。
+///
+/// P3-3（v3.2.6 审计）：旧实现内联 `category + (dueDate 有时刻 ? " · HH:mm" : "")`，
+/// 「仅开始时间」的任务在弹层整段丢时刻——正是本项目反复出现的「修复不横向
+/// 推广」模式。抽成顶层纯函数便于直接单测。
+String calendarRowSubtitle(Task task) {
+  final time = calendarTimeLabel(task);
+  return time.isEmpty ? task.category.label : '${task.category.label} · $time';
+}
+
+/// 日历任务条上的时间标签（T2-1 / T2-2 起，P3-2 v3.2.5 审计抽为顶层纯函数）。
+///
+/// 四态：
+/// ① **跨天区间任务**：显示「起-止」日期带（M/d-M/d），一眼看出这是区间带的一段；
+/// ② **带时刻的截止**：有预估且未完成时显示「起-止」时刻（截止 − 预估 = 占用起点），
+///    周视图的轻量「时间网格」表达；否则只显示截止「HH:mm」；
+/// ③ **只有开始时刻**（P3-2，v3.2.5 审计）：显示「HH:mm 起」。清除截止后的重复任务
+///    靠 startDate 参与日历，旧实现只读 dueDate，时间标签整段消失——用户看到一条
+///    任务条却不知道它 14:00 开始；
+/// ④ 其余：空串（纯日期形态不带时刻，不显示多余信息）。
+///
+/// 抽成顶层函数是为了让「仅开始时间」这条新分支能被直接单测（widget 测试需要
+/// 整个 CalendarScreen 的 Provider 环境）。
+/// P3-3（v3.2.6 审计）：②③④ 三态收进 [calendarTimeLabel]，与日期弹层共用。
+String calendarChipTimeLabel(Task task) {
+  if (_isSpanTask(task)) {
+    final s = task.startDate!;
+    final d0 = task.dueDate!;
+    return '${s.month}/${s.day}-${d0.month}/${d0.day}';
+  }
+  return calendarTimeLabel(task);
 }
 
 /// 完成数 → 热力等级（0~4）。
