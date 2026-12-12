@@ -1,8 +1,8 @@
 {
-  "version": "3.2.6",
-  "apkUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/download/v3.2.6/app-release-3.2.6-arm64.apk",
-  "apkSha256": "c5aacd2c5a9518b49c8f26cd5dfdb7cc43d3b57f922f4145dd1d70ddee83337c",
-  "releaseUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/tag/v3.2.6",
-  "releaseNotes": "v3.2.6（报表大字体溢出收口 / 批量计数不再倒挂 / 完成态与日历口径横向推广：P2×2 + P3×4）\n\n本轮落地《有条功能与操作审计报告（v3.2.5）》的 P2×2 + P3×4。零新增权限；无结构迁移，旧数据零迁移。\n\n① 周报 / 月报指标卡不再溢出（P2-1）：2×2 指标卡网格的格子高度改由卡片自身的内容下界推导（mainAxisExtent），随系统字体缩放增长；320dp / textScale 2.0 下 4 张卡不再出现黄黑条纹，默认字号布局与上一版逐像素一致。\n② 批量编辑计数不再倒挂（P2-2）：无截止任务拆成“无截止且已被其它字段更新”与“无截止且完全无变化”两项，确认文案的“其中 N 条”永不超过其父项；成功横幅收进同一括号，不再读成“已更新 1 条 + 另外 2 条”。\n③ 一次性任务完成态统一（P3-1）：完成日集合命中今天即晋升已完成，不再只对重复任务生效；午夜重置与桌面小组件改用同一套判定（读完成日集合），App 全程不打开时小组件也不会把今天已办的任务继续列为待办。\n④ 日历不再回填历史（P3-2）：清除截止后的重复任务从今天起继续显示，不再出现在创建之前的历史月份，也不再重算历史日期的计划占时；仅有开始时间的任务条显示“HH:mm 起”。\n⑤ 首页摘要卡标题行不再被裁切（P3-3）：标题行改为可换行布局，放不下时右侧入口整段换行，日期过长时省略号收缩；数值文本在极端窄格下不再硬裁。\n⑥ 更新原因说明不再缺失（P3-4）：清单无可用直链时入口按钮改为“手动下载”并先打开“无法应用内更新”说明页，用户能看到未发起下载的原因后再决定是否前往发布页。\n⑦ 质量：新增 10 项回归测试；全量 1264 项通过零失败；dart analyze 零 error，warning 41 条与上版持平。\n\n四站（Gitee releases-5 + 内网 Forgejo + NAS GitLab 8567 + GitHub）发布，固定 release keystore 签名，arm64-v8a 单架构。",
-  "signature": "HW2djrZqYExAttC8JtAXZC77a/A6vtLmSgLKxfYFam8YIXZki6im8snQ2B37clOfRflLzYbGtpg83EhRU5yPqw=="
+  "version": "3.2.7",
+  "apkUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/download/v3.2.7/app-release-3.2.7-arm64.apk",
+  "apkSha256": "cc950ddda21b24442fac1f0fed3f39ae834d9ed65bb2d372668a830f092e2b5b",
+  "releaseUrl": "https://gitee.com/jason1012/youtiao-releases-5/releases/tag/v3.2.7",
+  "releaseNotes": "v3.2.7（首页入口对齐回正 / 日历按天勾选 / 重复任务单一口径 / 窄格 KPI 可读：P2×2 + P3×4 + U×3）\n\n本轮落地《有条功能与操作审计报告（v3.2.6）》的全部 9 项新发现。零新增权限；无结构迁移，旧数据零迁移。\n\n① 首页摘要卡右侧入口回到右侧（P2-1）：标题行容器未撑满卡片宽度，上一版把“入口靠右”退化成“紧贴日期”、卡片右侧空出约 92dp；现放得下时左标题 / 右入口，放不下时整段换行。\n② 日历按被点击的那一天记完成（P2-2）：日期弹层勾选重复任务的完成记录写入当天而非“现在”，不再出现“勾了未来某天、该日之后每天都显示已勾选”，也不会误撤今天的重复提醒；撤销仍为 10 秒。\n③ 重复任务日历可见性统一（P3-2）：带截止日期的重复任务也按循环规则出现在每个循环日，与今日列表 / 看板 / 小组件同源，日历不再漏任务。\n④ 日期弹层不再丢“仅开始时间”（P3-3）：弹层行副标题与任务条共用同一时刻文案，“14:00 起”不再只剩分类名。\n⑤ 大字体下 KPI 数字可读（P3-4）：仅在放不下时对数值有限降字号（不改标签），不再显示成“1…”。\n⑥ 今日核心格子恢复垂直居中（U-1）；更新弹窗无可用直链时正文改为“可前往发布页手动下载”（U-2）；日期弹层条数改为“当天 N 个 · 其中跨天 M 段”（U-3）。\n⑦ 更新链路加固（P3-1）：APK 直链 / 重定向 / 发行页三处白名单统一前置路径净化，拒绝 .. 与百分号编码的斜杠等穿越变形；发行页前缀改按路径段命中。\n⑧ 质量：新增 18 项回归测试；全量 1282 项通过零失败；dart analyze 零 error，warning 41 条与上版持平。\n\n四站（Gitee releases-5 + 内网 Forgejo + NAS GitLab 8567 + GitHub）发布，固定 release keystore 签名，arm64-v8a 单架构。",
+  "signature": "SUYTugz4YKrnCh/MkCKtFzn48LDSCFmORc4BT1YXgP9OiWjS97Rv1MmpHCJY9CMC+/16gdDkxjGmiehVpghm7g=="
 }
