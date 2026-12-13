@@ -4297,12 +4297,17 @@ class TaskProvider extends ChangeNotifier {
   /// 今天。旧实现撤销走整体快照安装，[`_cancelRemindersFor`] 无条件撤 snooze 段
   /// → 用户在对「明天」标记完成后 10 秒内点撤销，今天已挂的「稍后提醒」被静默
   /// 撤掉且不会重建（[NotificationService.cancel] 默认 keepSnooze:false）。
+  ///
+  /// P3-1（v3.2.8 审计）：[keepRepeatSlots] 透传给 [_installTaskSnapshot]——
+  /// 上一轮只保住了 snooze 段，`cancelRepeatReminder` 仍撤 0..7 号重复槽位
+  /// （含今天已展示的那条），已展示的通知不会重建。见 [_cancelRemindersFor]。
   Future<bool> restoreTaskSnapshotPersisted(Task snapshot,
-      {bool keepSnooze = false}) async {
+      {bool keepSnooze = false, bool keepRepeatSlots = false}) async {
     final i = _tasks.indexWhere((t) => t.id == snapshot.id);
     if (i == -1) return false;
     if (identical(_tasks[i], snapshot)) return _persist();
-    _installTaskSnapshot(snapshot, i, keepSnooze: keepSnooze);
+    _installTaskSnapshot(snapshot, i,
+        keepSnooze: keepSnooze, keepRepeatSlots: keepRepeatSlots);
     return _persist();
   }
 
@@ -4310,7 +4315,8 @@ class TaskProvider extends ChangeNotifier {
   /// [restoreTaskSnapshotPersisted] 的共用安装体（内存替换 + 提醒重排 +
   /// notifyListeners）。撤提醒 / 重排的唯一责任点保持收口在两个公开入口
   /// （U3-3，v3.0.4 审计：cancelCurrent: false，撤一轮）。
-  void _installTaskSnapshot(Task snapshot, int i, {bool keepSnooze = false}) {
+  void _installTaskSnapshot(Task snapshot, int i,
+      {bool keepSnooze = false, bool keepRepeatSlots = false}) {
     _tasks[i] = snapshot;
     // 与 setStatus 保持同一套副作用口径：状态变了，提醒与重复锚点要跟着重排。
     // P2-4（v2.9.6 审计）：先撤在途，再重排。
@@ -4319,8 +4325,12 @@ class TaskProvider extends ChangeNotifier {
     // 「谁负责撤」的读代码心智负担变重。现 cancelCurrent: false，撤的唯一责任点
     // 收口到本入口这一次（对非重复任务同样必要：_reconcileDeadlineOnCompletion
     // 从不 cancel，「改期已挂明日闹钟 → 撤销回逾期快照」的幽灵提醒场景靠入口撤兜住）。
-    _cancelRemindersFor(snapshot.id, keepSnooze: keepSnooze);
+    _cancelRemindersFor(snapshot.id,
+        keepSnooze: keepSnooze, keepRepeatSlots: keepRepeatSlots);
     if (_tasks[i].isRepeating) {
+      // P3-1（v3.2.8 审计）：未撤重复槽时也不能漏重排——`_armedSignatures`
+      // 里记的是「标记完成」时那次下发的落点，签名随 doneDates 变化而不匹配，
+      // 于是这里会真实重算并覆盖落点，只是不先撤「今天已展示」的旧槽。
       _rescheduleRepeatOnCompletion(_tasks[i], cancelCurrent: false);
     } else {
       _reconcileDeadlineOnCompletion(_tasks[i]);
@@ -4425,16 +4435,30 @@ class TaskProvider extends ChangeNotifier {
   }
 
   /// 见 [_clearSkipFor]：完成态撤销时清掉某日的完成记录（并复位今天的完成态）。
+  ///
+  /// P3-3（v3.2.8 审计）：判据与 [Task.isDoneOn] **同源**——旧实现只看
+  /// `doneDates.contains(day)`，v2.9.0 之前的数据形态（`status=done` +
+  /// `completedAt=当日` + `doneDates` 空）在这里直接幂等返回：弹层里点「本次跳过」
+  /// 后同一天同时处于「已完成」与「已跳过」，勾选框仍是勾上的，撤销跳过后
+  /// 提醒也不回弹。[unmarkOccurrenceDone]（P3-1，v3.2.7）已补的历史判据
+  /// 同步搬到这里，两个互斥入口不再分叉。
   static Task _clearDoneFor(Task t, DateTime day) {
     final key = _ymd(day);
-    if (!t.doneDates.contains(key)) return t;
+    final hasDoneDate = t.doneDates.contains(key);
     final now = DateTime.now();
     final isToday =
         day.year == now.year && day.month == now.month && day.day == now.day;
+    // 历史判据（仅 v2.9.0 前的数据能命中）：任务级 done 且完成时刻就在该日。
+    final legacyDone = !hasDoneDate &&
+        t.done &&
+        t.completedAt != null &&
+        Task.isSameDay(t.completedAt!, day);
+    if (!hasDoneDate && !legacyDone) return t;
+    final resetTaskLevel = legacyDone || (isToday && t.done);
     return t.copyWith(
-      doneDates: _withDoneDate(t, false, day),
-      status: (isToday && t.done) ? TaskStatus.todo : t.status,
-      completedAt: (isToday && t.done) ? null : t.completedAt,
+      doneDates: hasDoneDate ? _withDoneDate(t, false, day) : t.doneDates,
+      status: resetTaskLevel ? TaskStatus.todo : t.status,
+      completedAt: resetTaskLevel ? null : t.completedAt,
     );
   }
 
@@ -6526,9 +6550,19 @@ class TaskProvider extends ChangeNotifier {
   /// 变化**时传 true —— 改名与提醒时刻无关，旧实现一并 `cancel` 掉 snooze 段
   /// 且没有重建入口，用户会被静默取消掉自己刚点的「稍后提醒」。取消后仍由
   /// 调用方用 [NotificationService.rebuildPendingSnooze] 按新标题重排。
-  void _cancelRemindersFor(String id, {bool keepSnooze = false}) {
+  ///
+  /// [keepRepeatSlots]（P3-1，v3.2.8 审计）：是否保留已下发的 0..7 号重复提醒
+  /// 槽位。occurrence-only 的撤销（对未来循环日标记完成 → 10 秒内撤销）此前
+  /// 只保住了 snooze 段，`cancelRepeatReminder` 仍无条件撤掉全部槽位——包括
+  /// **今天已经展示**的那条提醒；展示通知不会因重排重建，于是「在预览里点了
+  /// 明天、又撤销」会静默丢掉今天还没处理的提醒。与 [markOccurrenceDone] 的
+  /// `cancelCurrent: false` 同口径：不撤当前调度，只按新状态重排。
+  void _cancelRemindersFor(String id,
+      {bool keepSnooze = false, bool keepRepeatSlots = false}) {
     NotificationService.instance.cancel(id, keepSnooze: keepSnooze);
-    NotificationService.instance.cancelRepeatReminder(id);
+    if (!keepRepeatSlots) {
+      NotificationService.instance.cancelRepeatReminder(id);
+    }
   }
 
   /// 重复任务完成态变更后（setStatus / toggleDone /

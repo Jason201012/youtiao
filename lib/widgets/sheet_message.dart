@@ -26,6 +26,10 @@ import 'package:flutter/material.dart';
 
 /// U-1（v3.1.8 审计）：非交互消息条预留的布局高度（含 margin / padding），
 /// 使贴底点穿的提示不会视觉覆盖底部主操作按钮。
+///
+/// P3-2（v3.2.8 审计）：**交互态（带撤销按钮）同样预留**——旧实现只给非交互态
+/// 留空，撤销条直接盖在弹层最后一行任务上 10 秒：用户想再点一次该行，点到的是
+/// 「撤销」。（交互态本就拦截点击，覆盖等于「既看不见又点不到」。）
 const double _kBannerReservedHeight = 56;
 
 /// 弹层内消息条的控制器，由 [SheetMessageHost] 注册到 widget 树中。
@@ -46,6 +50,10 @@ class SheetMessageScope extends InheritedWidget {
   /// [onTimeout]：仅当这条消息**真的展示到自然超时**（用户没点动作、没手动
   /// 关闭）时回调。P3-4（v3.1.9 审计）新增——撤销条此前用裸 `Future.delayed`
   /// 补「窗口已结束」，排队中的条目不提前提示这件事只能由宿主裁决。
+  ///
+  /// [expiredHint]（P3-2，v3.2.8 审计）：弹层在消息展示期间被关闭时，本条会被
+  /// **移交给根 ScaffoldMessenger** 继续展示剩余时长；[onTimeout] 里的回调依赖
+  /// 已销毁的弹层 context 而无法再弹提示，故把「窗口已结束」文案一并带过来。
   final void Function(
     String message, {
     Duration duration,
@@ -53,6 +61,7 @@ class SheetMessageScope extends InheritedWidget {
     String? actionLabel,
     VoidCallback? onAction,
     VoidCallback? onTimeout,
+    String? expiredHint,
   }) show;
 
   /// P2-2：进度弹层（更高路由）仍在前台时把消息排队，待它退场后由
@@ -64,6 +73,7 @@ class SheetMessageScope extends InheritedWidget {
     String? actionLabel,
     VoidCallback? onAction,
     VoidCallback? onTimeout,
+    String? expiredHint,
   }) enqueue;
 
   @override
@@ -78,6 +88,7 @@ typedef _QueuedMessage = ({
   String? actionLabel,
   VoidCallback? onAction,
   VoidCallback? onTimeout,
+  String? expiredHint,
 });
 
 /// U-3（v3.1.7 审计）：失败 / 校验类文案判定（公开，便于回归测试）。
@@ -116,6 +127,18 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   VoidCallback? _onTimeout;
   Timer? _timer;
 
+  /// P3-2（v3.2.8 审计）：当前展示的消息原文与截止时刻。
+  ///
+  /// 弹层在消息（尤其是 10 秒撤销条）展示期间被关闭时，[dispose] 里要把**剩余
+  /// 窗口**移交给根 ScaffoldMessenger —— 旧实现 `_timer.cancel()` 后消息与撤销
+  /// 入口一同消失，用户既点不到「撤销」，也收不到「窗口已结束」的回执。
+  _QueuedMessage? _current;
+  DateTime? _currentDeadline;
+
+  /// 根 ScaffoldMessenger（P3-2，v3.2.8 审计）：dispose 时用它接管未消费的消息。
+  /// 在 [didChangeDependencies] 里捕获——`dispose` 阶段不能再做 InheritedWidget 查找。
+  ScaffoldMessengerState? _rootMessenger;
+
   /// P3-4（v3.1.9 审计）：展示中消息的**显示序号**。消息条同一时刻只显示一条，
   /// 但「显示 A → A 超时 → 显示 B」之间旧定时器可能还没被回收；序号让陈旧
   /// 定时器认领不到自己那一代，避免误关后一条。
@@ -146,6 +169,7 @@ class SheetMessageHostState extends State<SheetMessageHost> {
     String? actionLabel,
     VoidCallback? onAction,
     VoidCallback? onTimeout,
+    String? expiredHint,
   }) {
     _present((
       text: message,
@@ -154,6 +178,7 @@ class SheetMessageHostState extends State<SheetMessageHost> {
       actionLabel: actionLabel,
       onAction: onAction,
       onTimeout: onTimeout,
+      expiredHint: expiredHint,
     ));
   }
 
@@ -170,6 +195,8 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   void _display(_QueuedMessage m) {
     if (!mounted) return;
     final seq = ++_displaySeq;
+    _current = m;
+    _currentDeadline = DateTime.now().add(m.duration);
     setState(() {
       _message = m.text;
       _isError = m.isError;
@@ -192,6 +219,8 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   void _advance() {
     _timer?.cancel();
     _timer = null;
+    _current = null;
+    _currentDeadline = null;
     if (!mounted) return;
     if (_queue.isEmpty) {
       if (_message != null) {
@@ -229,6 +258,7 @@ class SheetMessageHostState extends State<SheetMessageHost> {
     String? actionLabel,
     VoidCallback? onAction,
     VoidCallback? onTimeout,
+    String? expiredHint,
   }) {
     _pending.add((
       text: message,
@@ -237,6 +267,7 @@ class SheetMessageHostState extends State<SheetMessageHost> {
       actionLabel: actionLabel,
       onAction: onAction,
       onTimeout: onTimeout,
+      expiredHint: expiredHint,
     ));
     // P3-2（v3.1.7 审计）：入队本身不触发 rebuild，必须主动调度一次检查。
     // 若此刻已被更高路由覆盖，build 中的 ModalRoute.isCurrent 依赖会在
@@ -258,9 +289,79 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // P3-2（v3.2.8 审计）：dispose 阶段不能再做 InheritedWidget 查找，提前抓住
+    // 根 messenger（弹层自身不提供 ScaffoldMessenger，拿到的一定是根那个）。
+    _rootMessenger = ScaffoldMessenger.maybeOf(context);
+  }
+
+  @override
   void dispose() {
     _timer?.cancel();
+    _handOffToRoot();
     super.dispose();
+  }
+
+  /// P3-2（v3.2.8 审计）：弹层被关闭时把**还没消费完**的消息移交给根
+  /// ScaffoldMessenger，保留剩余撤销窗口。
+  ///
+  /// 旧实现只 `_timer.cancel()`：消息条与「撤销」入口随弹层一起消失，且因为
+  /// 定时器被取消，连「撤销窗口已结束」的补白都不会出现——用户以为撤销仍然有效。
+  /// 这里按剩余时长重建 SnackBar（撤销动作原样搬运），超时收起时补一句
+  /// 该消息自带的 [expiredHint]（或通用「撤销窗口已结束」）。
+  void _handOffToRoot() {
+    final messenger = _rootMessenger;
+    final current = _current;
+    final items = <_QueuedMessage>[
+      if (current != null) current,
+      ..._queue,
+      ..._pending,
+    ];
+    _queue.clear();
+    _pending.clear();
+    if (messenger == null || items.isEmpty) return;
+    final now = DateTime.now();
+    // dispose 发生在路由退场动画里，直接 showSnackBar 会在退场的 layout 阶段
+    // 触发 messenger 的 setState；排到帧后执行。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!messenger.mounted) return;
+      for (var i = 0; i < items.length; i++) {
+        final m = items[i];
+        // 第一条（正在展示的那条）只保留剩余时长；排队中的按其完整时长展示。
+        var duration = m.duration;
+        if (i == 0 && _currentDeadline != null) {
+          final left = _currentDeadline!.difference(now);
+          duration = left > const Duration(seconds: 1)
+              ? left
+              : const Duration(seconds: 1);
+        }
+        var actionPressed = false;
+        final onAction = m.onAction;
+        final controller = messenger.showSnackBar(SnackBar(
+          content: Text(m.text),
+          duration: duration,
+          action: (m.actionLabel != null && onAction != null)
+              ? SnackBarAction(
+                  label: m.actionLabel!,
+                  onPressed: () {
+                    actionPressed = true;
+                    onAction();
+                  },
+                )
+              : null,
+        ));
+        if (onAction == null) continue;
+        controller.closed.then((reason) {
+          if (actionPressed || reason != SnackBarClosedReason.timeout) return;
+          if (!messenger.mounted) return;
+          messenger.showSnackBar(SnackBar(
+            content: Text(m.expiredHint ?? '撤销窗口已结束'),
+            duration: const Duration(seconds: 2),
+          ));
+        });
+      }
+    });
   }
 
   @override
@@ -290,15 +391,15 @@ class SheetMessageHostState extends State<SheetMessageHost> {
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          // U-1（v3.1.8 审计）：为**非交互**消息条预留布局高度。旧实现消息条
-          // 贴底且 IgnorePointer 点穿，视觉上盖住「保存 / 删除 / 确定」主操作，
+          // U-1（v3.1.8 审计）：为消息条预留布局高度。旧实现消息条贴底且
+          // IgnorePointer 点穿，视觉上盖住「保存 / 删除 / 确定」主操作，
           // 用户看不到按钮却可能点到它。预留一段空白后消息条只覆盖该空白区，
-          // 点穿不再有误触风险；交互态（带撤销按钮）本就需要点击，不预留。
+          // 点穿不再有误触风险。
+          // P3-1（v3.2.8 审计）：**交互态也预留**——撤销条盖住最后一行任务
+          // 时点击会被它截获（用户想再勾一次该行，点到的是「撤销」）。
           Padding(
             padding: EdgeInsets.only(
-                bottom: _message != null && !interactive
-                    ? _kBannerReservedHeight
-                    : 0),
+                bottom: _message != null ? _kBannerReservedHeight : 0),
             child: widget.child,
           ),
           if (_message != null)
@@ -477,6 +578,7 @@ void _dispatch(
   String? actionLabel,
   VoidCallback? onAction,
   VoidCallback? onTimeout,
+  String? expiredHint,
 }) {
   if (_coveredByHigherRoute(context)) {
     if (_progressLayers > 0) {
@@ -499,6 +601,7 @@ void _dispatch(
       actionLabel: actionLabel,
       onAction: onAction,
       onTimeout: onTimeout,
+      expiredHint: expiredHint,
     );
     return;
   }
@@ -509,6 +612,7 @@ void _dispatch(
     actionLabel: actionLabel,
     onAction: onAction,
     onTimeout: onTimeout,
+    expiredHint: expiredHint,
   );
 }
 
@@ -526,6 +630,9 @@ void showSheetMessage(
   String? actionLabel,
   VoidCallback? onAction,
   VoidCallback? onTimeout,
+  // P3-2（v3.2.8 审计）：弹层若在本条展示期间关闭，移交根 Scaffold 后超时
+  // 仍要能补这句回执（此时弹层 context 已销毁，[onTimeout] 里的回调是死路）。
+  String? expiredHint,
 }) {
   final scope = context.getInheritedWidgetOfExactType<SheetMessageScope>();
   final hasAction = actionLabel != null && onAction != null;
@@ -549,7 +656,8 @@ void showSheetMessage(
       isError: isError ?? sheetMessageLooksLikeError(message),
       actionLabel: actionLabel,
       onAction: onAction,
-      onTimeout: onTimeout);
+      onTimeout: onTimeout,
+      expiredHint: expiredHint);
 }
 
 /// P2-2（v3.1.6 审计）：**替代** `ScaffoldMessenger.of(context).showSnackBar(...)`

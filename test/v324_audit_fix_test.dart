@@ -317,7 +317,15 @@ void main() {
   });
 
   // ── U-A 大字体 ──────────────────────────────────────────────────
-  group('U-A 大字体不被 FittedBox 抵消', () {
+  //
+  // U-3（v3.2.8 审计）定案：**保留 `FittedBox(scaleDown)`**，口径统一为
+  // 「放不下才降字号」——格子随 textScale 变高（`childAspectRatio` /
+  // `minHeight`），只有内容确实超出可用宽度时才按比例缩小，放得下时逐像素
+  // 等于用户设定的字号。取舍理由：截断（旧 `maxLines + ellipsis`）会直接丢失
+  // KPI 信息，而「极端窄格 + 超大字号」下必然放不下，降字号是可读性的下限。
+  // 本组用例的标题随之改写（v3.2.4 时曾主张「完全不缩放」，v3.2.8 起是
+  // 「仅在放不下时缩放」），断言不再与标题互相矛盾。
+  group('U-A 大字体不被整体缩回默认观感', () {
     testWidgets('统计卡随 textScale 增高、三卡等高且不再缩放文字', (tester) async {
       addTearDown(() {
         tester.view.resetPhysicalSize();
@@ -378,7 +386,8 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('今日核心格子 textScale 2.0 下不再 FittedBox 且无溢出', (tester) async {
+    testWidgets('今日核心格子 textScale 2.0 下数值完整且无溢出（放不下才降字号）',
+        (tester) async {
       addTearDown(() {
         tester.view.resetPhysicalSize();
         tester.view.resetDevicePixelRatio();

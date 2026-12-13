@@ -135,18 +135,23 @@ Future<bool> consumeUndoWrite(
 /// 必须与 [TaskProvider.markOccurrenceDone] 的 `cancelCurrent: false` 同口径：
 /// 未来日操作不波及今天。旧实现撤销走整体快照安装，无条件撤 snooze 段，于是
 /// 「标记明天完成 → 10 秒内撤销」会把今天已挂的「稍后提醒」静默撤掉且不重建。
+///
+/// [keepRepeatSlots]：P3-1（v3.2.8 审计）——同上但针对 0..7 号重复提醒槽位。
+/// 上一轮只保住了 snooze，`cancelRepeatReminder` 仍把今天已展示的重复提醒一并
+/// 撤掉（展示通知不会重建）。occurrence-only 撤销传 true：只按快照重排，不先撤。
 UndoAction taskUndoAction(
   BuildContext context,
   TaskProvider provider,
   List<Task> snapshots, {
   bool keepSnooze = false,
+  bool keepRepeatSlots = false,
 }) {
   return () async {
     var ok = true;
     var notSaved = false;
     for (final s in snapshots) {
-      final r =
-          await provider.restoreTaskSnapshotPersisted(s, keepSnooze: keepSnooze);
+      final r = await provider.restoreTaskSnapshotPersisted(s,
+          keepSnooze: keepSnooze, keepRepeatSlots: keepRepeatSlots);
       if (!r) {
         if (provider.byId(s.id) == null) {
           ok = false; // 任务已删：真失效
@@ -237,6 +242,9 @@ Future<void> toggleOccurrenceDoneWithUndo(
     context,
     content: undoContent(wasDone ? '已取消「$title」$md 的完成' : '已完成「$title」($md)'),
     // P3-2（v3.2.7 审计）：未来日的撤销保留今天的 snooze / 确认条。
-    onUndo: taskUndoAction(context, provider, [task], keepSnooze: !isToday),
+    // P3-1（v3.2.8 审计）：连重复提醒槽位一起保留——旧实现撤掉 0..7 全部槽位，
+    // 今天已展示、用户还没处理的提醒不会重建。
+    onUndo: taskUndoAction(context, provider, [task],
+        keepSnooze: !isToday, keepRepeatSlots: !isToday),
   );
 }

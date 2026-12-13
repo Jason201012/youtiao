@@ -149,6 +149,11 @@ ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? showUndoSnackBar(
                   context, expiredHint ?? expiredHintFromContent(content),
                   duration: const Duration(seconds: 2));
             },
+      // P3-2（v3.2.8 审计）：弹层在撤销窗口内被关闭时，宿主把这条消息移交给
+      // 根 ScaffoldMessenger 继续展示剩余时长。那时弹层 context 已销毁，
+      // [onTimeout] 里的 `showSheetMessage` 会静默返回——把文案一并带过去，
+      // 由宿主在 SnackBar 自然超时后补「窗口已结束」。
+      expiredHint: expiredHint ?? expiredHintFromContent(content),
     );
     return null;
   }
