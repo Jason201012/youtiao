@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderProxyBox;
 
 /// P2-2（v3.1.6 审计）：**弹层内可见消息**的唯一真源。
 ///
@@ -30,7 +31,50 @@ import 'package:flutter/material.dart';
 /// P3-2（v3.2.8 审计）：**交互态（带撤销按钮）同样预留**——旧实现只给非交互态
 /// 留空，撤销条直接盖在弹层最后一行任务上 10 秒：用户想再点一次该行，点到的是
 /// 「撤销」。（交互态本就拦截点击，覆盖等于「既看不见又点不到」。）
+///
+/// P3-1′（v3.2.9 审计）：本常量降级为**首帧估计值**。旧实现按固定 56dp 预留，
+/// 而消息条高度随文案长度与系统字号变化：textScale 2.0 + 长标题实测横幅高
+/// 198dp（屏高 800），预留 56 时重叠 98px，最后一行被整段压住；默认字号下长
+/// 标题折两行也会超出。现在由 [_MeasureSize] 实测横幅高度并在下一帧同步
+/// （见 [SheetMessageHostState._bannerHeight]），本常量只用于测量完成前的首帧。
 const double _kBannerReservedHeight = 56;
+
+/// P3-1′（v3.2.9 审计）：测量子节点实际尺寸的轻量 RenderObject 包装。
+///
+/// 用于「预留高度必须等于横幅真实高度」：横幅宽度由屏宽决定、与预留高度无关，
+/// 因此「测量 → 回写 padding」不会形成布局回路（一轮即收敛）。
+class _MeasureSize extends SingleChildRenderObjectWidget {
+  const _MeasureSize({required this.onChange, required Widget super.child});
+
+  final ValueChanged<Size> onChange;
+
+  @override
+  _RenderMeasureSize createRenderObject(BuildContext context) =>
+      _RenderMeasureSize(onChange);
+
+  @override
+  void updateRenderObject(
+      BuildContext context, _RenderMeasureSize renderObject) {
+    renderObject.onChange = onChange;
+  }
+}
+
+class _RenderMeasureSize extends RenderProxyBox {
+  _RenderMeasureSize(this.onChange);
+
+  ValueChanged<Size> onChange;
+  Size? _last;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final size = child?.size ?? Size.zero;
+    if (_last == size) return;
+    _last = size;
+    // 布局阶段不能 setState：排到帧后回写。
+    WidgetsBinding.instance.addPostFrameCallback((_) => onChange(size));
+  }
+}
 
 /// 弹层内消息条的控制器，由 [SheetMessageHost] 注册到 widget 树中。
 class SheetMessageScope extends InheritedWidget {
@@ -138,6 +182,10 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   /// 根 ScaffoldMessenger（P3-2，v3.2.8 审计）：dispose 时用它接管未消费的消息。
   /// 在 [didChangeDependencies] 里捕获——`dispose` 阶段不能再做 InheritedWidget 查找。
   ScaffoldMessengerState? _rootMessenger;
+
+  /// P3-1′（v3.2.9 审计）：**实测**的横幅高度（含 margin），用于精确预留。
+  /// 空值 = 还没量过（首帧），退回 [_kBannerReservedHeight]。
+  double? _bannerHeight;
 
   /// P3-4（v3.1.9 审计）：展示中消息的**显示序号**。消息条同一时刻只显示一条，
   /// 但「显示 A → A 超时 → 显示 B」之间旧定时器可能还没被回收；序号让陈旧
@@ -250,6 +298,18 @@ class SheetMessageHostState extends State<SheetMessageHost> {
 
   void _dismiss() => _advance();
 
+  /// P3-1′（v3.2.9 审计）：横幅实测高度回写——预留高度与横幅同源。
+  void _onBannerMeasured(Size size) {
+    if (!mounted) return;
+    final h = size.height;
+    if (_bannerHeight != null && (_bannerHeight! - h).abs() < 0.5) return;
+    setState(() => _bannerHeight = h);
+  }
+
+  /// 当前实测的横幅高度（仅测试可见，用于核对「预留 ≥ 实测」）。
+  @visibleForTesting
+  double? get debugBannerHeight => _bannerHeight;
+
   /// 进度层（showDialog 等更高路由）仍在前台时先排队，避免消息条被它盖住。
   void enqueue(
     String message, {
@@ -310,13 +370,20 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   /// 定时器被取消，连「撤销窗口已结束」的补白都不会出现——用户以为撤销仍然有效。
   /// 这里按剩余时长重建 SnackBar（撤销动作原样搬运），超时收起时补一句
   /// 该消息自带的 [expiredHint]（或通用「撤销窗口已结束」）。
+  ///
+  /// P3-2′（v3.2.9 审计）：**只移交带动作的消息**。P3-2 的目标是「别让撤销入口
+  /// 消失」，旧实现却把 `_current` / `_queue` / `_pending` 无条件全部搬走：在弹层里
+  /// 看到「已跳过」「写入失败」这类没有撤销动作的瞬时提示后立刻关闭弹层，同一句
+  /// 话会搬到页面底部**再显示一次**剩余时长，而它已经和当前页面毫无关系；`_pending`
+  /// （进度层排队结论）同样会被提前抖出来。无动作消息按旧行为随宿主销毁。
   void _handOffToRoot() {
     final messenger = _rootMessenger;
     final current = _current;
+    final currentHasAction = current != null && current.onAction != null;
     final items = <_QueuedMessage>[
-      if (current != null) current,
-      ..._queue,
-      ..._pending,
+      if (currentHasAction) current,
+      ..._queue.where((m) => m.onAction != null),
+      ..._pending.where((m) => m.onAction != null),
     ];
     _queue.clear();
     _pending.clear();
@@ -330,7 +397,7 @@ class SheetMessageHostState extends State<SheetMessageHost> {
         final m = items[i];
         // 第一条（正在展示的那条）只保留剩余时长；排队中的按其完整时长展示。
         var duration = m.duration;
-        if (i == 0 && _currentDeadline != null) {
+        if (i == 0 && currentHasAction && _currentDeadline != null) {
           final left = _currentDeadline!.difference(now);
           duration = left > const Duration(seconds: 1)
               ? left
@@ -397,9 +464,13 @@ class SheetMessageHostState extends State<SheetMessageHost> {
           // 点穿不再有误触风险。
           // P3-1（v3.2.8 审计）：**交互态也预留**——撤销条盖住最后一行任务
           // 时点击会被它截获（用户想再勾一次该行，点到的是「撤销」）。
+          // P3-1′（v3.2.9 审计）：预留量改为**实测横幅高度**——固定 56dp 在
+          // 长文案 / textScale 2.0 下远小于真实横幅（实测 198dp），重叠 98px。
           Padding(
             padding: EdgeInsets.only(
-                bottom: _message != null ? _kBannerReservedHeight : 0),
+                bottom: _message == null
+                    ? 0
+                    : (_bannerHeight ?? _kBannerReservedHeight)),
             child: widget.child,
           ),
           if (_message != null)
@@ -407,16 +478,19 @@ class SheetMessageHostState extends State<SheetMessageHost> {
               bottom: 0,
               left: 0,
               right: 0,
-              child: IgnorePointer(
-                ignoring: !interactive,
-                child: _SheetMessageBanner(
-                  message: _message!,
-                  isError: _isError,
-                  actionLabel: _actionLabel,
-                  // P3-4（v3.1.9 审计）：动作按钮改走「先收起再执行」。
-                  onAction: interactive ? _runAction : null,
-                  showClose: interactive,
-                  onClose: _dismiss,
+              child: _MeasureSize(
+                onChange: _onBannerMeasured,
+                child: IgnorePointer(
+                  ignoring: !interactive,
+                  child: _SheetMessageBanner(
+                    message: _message!,
+                    isError: _isError,
+                    actionLabel: _actionLabel,
+                    // P3-4（v3.1.9 审计）：动作按钮改走「先收起再执行」。
+                    onAction: interactive ? _runAction : null,
+                    showClose: interactive,
+                    onClose: _dismiss,
+                  ),
                 ),
               ),
             ),
@@ -614,6 +688,62 @@ void _dispatch(
     onTimeout: onTimeout,
     expiredHint: expiredHint,
   );
+}
+
+/// P2-2′（v3.2.9 审计）：**可能在弹层销毁之后才触发**的提示器。
+///
+/// 撤销条被移交到根 `ScaffoldMessenger` 之后（弹层已关闭），用户仍可能点它：
+/// 此时 `showUndoSnackBar` 捕获的弹层 `context` 已 deactivate，
+/// `showSheetMessage` 里的 `getInheritedWidgetOfExactType` 直接抛
+/// `Looking up a deactivated widget's ancestor is unsafe`（debug），release 下
+/// 断言被跳过、宿主查找返回 null → **静默丢弃**：用户点了「撤销」什么都没发生，
+/// 任务已删也不告知「撤销已失效」，与 v2.9.6「撤销缓冲失效不能静默」的承诺矛盾。
+///
+/// 本类在**调用时**（context 仍存活）就把根 messenger 抓在手里，展示时按
+/// 「context 是否仍挂载」分流：存活 → 弹层内消息条（原行为）；已销毁 → 根
+/// SnackBar（失败回执照样可见、可读）。
+class SheetMessageTarget {
+  SheetMessageTarget(BuildContext context)
+      : _context = context,
+        _rootMessenger = ScaffoldMessenger.maybeOf(context);
+
+  final BuildContext _context;
+
+  /// 调用时刻的根 messenger；`dispose` 后不能再查 InheritedWidget，必须提前抓。
+  final ScaffoldMessengerState? _rootMessenger;
+
+  /// 弹层 context 是否仍然存活（仅测试与调试可见）。
+  bool get hasLiveContext => _context.mounted;
+
+  void show(
+    String message, {
+    Duration duration = const Duration(seconds: 3),
+    bool? isError,
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
+    if (_context.mounted) {
+      showSheetMessage(
+        _context,
+        message,
+        duration: duration,
+        isError: isError,
+        actionLabel: actionLabel,
+        onAction: onAction,
+      );
+      return;
+    }
+    final messenger = _rootMessenger;
+    if (messenger == null || !messenger.mounted) return;
+    final hasAction = actionLabel != null && onAction != null;
+    messenger.showSnackBar(SnackBar(
+      content: Text(message),
+      duration: duration,
+      action: hasAction
+          ? SnackBarAction(label: actionLabel, onPressed: onAction)
+          : null,
+    ));
+  }
 }
 
 /// 弹层内直接显示一段文字（不需要构造 SnackBar 时的简写）。

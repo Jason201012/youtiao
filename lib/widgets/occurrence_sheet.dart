@@ -158,6 +158,10 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
     // P2-2：所有重复类型都走 provider.skipOccurrence（内部已统一重排提醒），
     // 不再用 updateTask 写 skipDates，避免 reminder 链路与列表标记脱节。
     if (_isSkipped(d)) return;
+    // P3-4′（v3.2.9 审计）：**已完成**的日子不再允许跳过（含「移到下一天」）。
+    // 跳过与完成互斥，`skipOccurrence` 必须清掉当天完成记录；菜单虽已按状态
+    // 互斥屏蔽了这两个入口，这里再兜一道程序入口（`_deferSkipped` 等旁路）。
+    if (_isDone(d)) return;
     if (defer) {
       // 「移到下一天」= 把当前 occurrence 跳过 + 在新日期另落一次性副本。
       // F-2（v2.8.5 审计）：若 newDay 本身就是循环日，provider 只会 skip 本次、
@@ -453,7 +457,14 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
                             if (skipped)
                               const PopupMenuItem(
                                   value: 'unskip', child: Text('撤销跳过'))
-                            else ...[
+                            // P3-4′（v3.2.9 审计）：已完成的行**不再提供**「跳过一次 /
+                            // 移到下一天」。旧实现两者并存：跳过会经 `_clearDoneFor`
+                            // 抹掉当天的 doneDates 与任务级完成态，而「撤销跳过」只删
+                            // skipDates —— 完成记录永久丢失、统计与连续天数少一天，
+                            // 一次误触即不可逆，与「跳过 ≠ 完成」的文案承诺相反。
+                            // 菜单只留「标记未完成」，用户想跳就先取消完成（同一天
+                            // 不会再出现「已完成 + 已跳过」的双态）。
+                            else if (!done) ...[
                               const PopupMenuItem(
                                   value: 'skip', child: Text('跳过一次')),
                               const PopupMenuItem(

@@ -106,10 +106,16 @@ ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? showUndoSnackBar(
   final sheetScope =
       context.getInheritedWidgetOfExactType<SheetMessageScope>();
   if (sheetScope != null) {
+    // P2-2′（v3.2.9 审计）：本条可能被宿主移交到根 ScaffoldMessenger 继续展示，
+    // 那时弹层 context 已销毁——失败 / 超时提示必须有一个**不依赖弹层存活**的
+    // 载体，否则 debug 抛「deactivated widget's ancestor」、release 静默丢弃
+    // （用户点了「撤销」什么都看不到）。[SheetMessageTarget] 在调用时刻抓住根
+    // messenger，按 context 存活与否分流。
+    final target = SheetMessageTarget(context);
+
     void showFailure() {
       final msg = failureHint ?? '撤销已失效：该操作已不可恢复';
-      showSheetMessage(
-        context,
+      target.show(
         msg,
         duration: failureAction == null
             ? const Duration(seconds: 2)
@@ -144,9 +150,10 @@ ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? showUndoSnackBar(
       onTimeout: onUndo == null
           ? null
           : () {
-              if (!context.mounted) return;
-              showSheetMessage(
-                  context, expiredHint ?? expiredHintFromContent(content),
+              // P2-2′（v3.2.9 审计）：`context.mounted` 早退会让移交后的超时
+              // 回执彻底消失；改由 [SheetMessageTarget] 分流（存活 → 弹层内，
+              // 已销毁 → 根 SnackBar）。
+              target.show(expiredHint ?? expiredHintFromContent(content),
                   duration: const Duration(seconds: 2));
             },
       // P3-2（v3.2.8 审计）：弹层在撤销窗口内被关闭时，宿主把这条消息移交给

@@ -497,12 +497,24 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 ? base.withAlpha(70)
                 : _heatColor(level, base, isDark),
             borderRadius: BorderRadius.circular(AppColors.progressRadius),
-            border: isToday
-                ? Border.all(color: base, width: 2)
-                : (candidate.isNotEmpty
-                    ? Border.all(color: base, width: 1.5)
-                    : null),
           ),
+          // P2-3′（v3.2.9 审计）：今日 / 投放高亮改画在 **foregroundDecoration**。
+          //
+          // 旧实现用 `decoration.border`：`BoxDecoration.border` 会把子节点再内缩
+          // 一个边框宽度，于是「今天」这一格的可用高比其它日期少 2×2dp（360dp
+          // 屏上是 85 → 81dp），`MonthCellMetrics` 按实际高算出 `metaRows = 0`，
+          // 计划 / 专注 / 「+N」整行被挤掉——用户最关心的一格反而信息最少，而
+          // 外层 `monthCellExtent` 是按普通格估高的，两处不同源。
+          // 前景装饰只**覆盖绘制**、不参与布局：今日与其它日期的格内可用高完全相同，
+          // 边框标记不再需要（也无法）进入高度模型。
+          foregroundDecoration: (isToday || candidate.isNotEmpty)
+              ? BoxDecoration(
+                  borderRadius:
+                      BorderRadius.circular(AppColors.progressRadius),
+                  border: Border.all(
+                      color: base, width: isToday ? 2 : 1.5),
+                )
+              : null,
           padding: const EdgeInsets.fromLTRB(3, 3, 3, 2),
           // P2-1 / P3-4（v3.2.8 审计）：格内行数由**可用高度**决定，不再由
           // `textScale` 启发式决定。旧实现外层按「1 条任务 + 「+N」+ 计划行」
@@ -518,9 +530,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
             );
             final chipCount = metrics.chipsFit;
             final hidden = orderedTasks.length - chipCount;
+            // U-3（v3.2.9 审计）：「+N」**不再占用元信息行**——它挪到日期行右侧
+            // （见下方日期 Row）。旧实现 `+N` 与「计划 / 专注」抢同一行且优先级更高：
+            // 3 条任务的格子只显示「+1」，当天的「计划 1.5h」被藏起来，同一天的信息
+            // 优先级随任务条数翻转（2 条时显示计划、3 条时反而不显示）。
             var metaRows = metrics.metaRows;
-            final showMore = hidden > 0 && metaRows > 0;
-            if (showMore) metaRows--;
             final showFocus = focusMin > 0 && metaRows > 0;
             if (showFocus) metaRows--;
             final showPlan = planMin > 0 && metaRows > 0;
@@ -550,32 +564,43 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         ),
                         const SizedBox(width: 2),
                         // P0-3：农历小字靠右对齐，格子窄时自动省略，不挤压日期数字。
-                        if (lunar.text.isNotEmpty)
-                          Expanded(
-                            child: Text(
-                              lunar.text,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.end,
-                              style: TextStyle(
-                                fontSize: 9,
-                                color: lunar.isFestival
-                                    ? (strong ? Colors.white : ext.accent)
-                                    : textColor.withAlpha(170),
-                              ),
-                            ),
+                        Expanded(
+                          child: lunar.text.isEmpty
+                              ? const SizedBox.shrink()
+                              : Text(
+                                  lunar.text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.end,
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    color: lunar.isFestival
+                                        ? (strong
+                                            ? Colors.white
+                                            : ext.accent)
+                                        : textColor.withAlpha(170),
+                                  ),
+                                ),
+                        ),
+                        // U-3（v3.2.9 审计）：「+N」移到日期行右侧——日期行恒为
+                        // 一行（农历省略），元信息行整行留给「计划 / 专注」。旧实现
+                        // 它与计划行抢位且优先，3 条任务时「计划 1.5h」被永久藏起来。
+                        if (hidden > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 2),
+                            child: Text('+$hidden',
+                                style:
+                                    TextStyle(fontSize: 9, color: ext.meta)),
                           ),
                       ],
                     ),
                     const SizedBox(height: 2),
                     for (final t in orderedTasks.take(chipCount))
-                      _taskChip(t, onBg, isDark, ext, dense: true, day: date),
-                    if (showMore)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 1, left: 2),
-                        child: Text('+$hidden',
-                            style: TextStyle(fontSize: 10, color: ext.meta)),
-                      ),
+                      // P2-3′ / U-1（v3.2.9 审计）：把格宽（已扣内外边距的真实
+                      // 可用宽）传给任务条——它用格宽而不是字号决定「能否放下
+                      // 时刻标签」，见 [_taskChip] 的 showTime 判据。
+                      _taskChip(t, onBg, isDark, ext,
+                          dense: true, day: date, denseWidth: box.maxWidth),
                     if (showFocus)
                       Padding(
                         padding: const EdgeInsets.only(top: 1, left: 2),
@@ -634,64 +659,104 @@ class _CalendarScreenState extends State<CalendarScreen> {
   ///    用户看不到任何完成反馈。
   /// 现按「这一天」判定（见 [calendarChipDoneOn]）：重复任务读该日 occurrence，
   /// 一次性任务仍读任务级 `done`。
+  /// [denseWidth]：月格（[dense]）的**真实可用格宽**（已扣格子内外边距）。
+  /// 只用于判定「放得下时刻标签」，不参与其它布局。
   Widget _taskChip(Task task, Color onBg, bool isDark, dynamic ext,
-      {bool dense = false, DateTime? day}) {
+      {bool dense = false, DateTime? day, double? denseWidth}) {
     final pColor = _priorityColor(task.priority, isDark);
     final done = calendarChipDoneOn(task, day);
     // T2-1 / T2-2（v2.9.2 功能增强）：条上时间标签三态见 [calendarChipTimeLabel]。
     // P3-2（v3.2.5 审计）：计算抽为顶层纯函数，便于直接单测「仅开始时间」分支。
     // U-3（v3.2.7 审计）：跨天 + 重复任务在循环日改显示「当天这次循环」的时刻。
     final String time = calendarChipTimeLabel(task, day: day);
-    // P2-1（v3.2.8 审计）：月格（dense）**一律不渲染**时刻 / 日期带标签。
+    // U-1（v3.2.9 审计）：月格时刻标签**按格宽**决定是否渲染，而不是无条件关闭。
     //
-    // 旧实现只在 `textScale > 1` 时隐藏，于是最常用的默认字号下：月格条内宽约
-    // 31dp（360dp 屏），而系统字体下一个「10:00」就要约 24dp + 4dp 间距——
-    // `Row` 先按无界宽度量非 flex 的时间标签，`Expanded` 的标题只能拿到 0 宽，
-    // 用户看到的是一条「只有时间、没有名字」的任务条，且该条横向溢出 37px。
-    // 「标题宽度 > 0」是结构性要求，与字体无关（Ahem 与 Arial 实测同结论），
-    // 因此这里按**格宽**而不是字号关闭时间标签：月格只承载标题，时刻在周视图
-    // 任务条与日期弹层行副标题（[calendarRowSubtitle]）都完整可见。
-    final showTime = time.isNotEmpty && !dense;
+    // P2-1（v3.2.8 审计）曾把月格时刻整段砍掉，理由是「360dp 屏上 10:00 就要
+    // 24dp，标题被挤成 0 宽」。代价是月视图再也分不出「10:00 截止」与「全天」，
+    // 跨天任务也失去区间标识（只能切周视图 / 点开弹层）。这里恢复「放得下才显示」：
+    // 格宽 ≥ [kMonthCellTimeMinWidth] 时渲染时刻，否则只留标题——手机竖屏仍是
+    // 标题优先，平板 / 横屏月格变宽后时刻自然出现，「标题宽度 > 0」的结构性要求
+    // 不受影响（时刻永远排在标题之后且标题是 Expanded）。
+    final roomForTime =
+        !dense || (denseWidth != null && denseWidth >= kMonthCellTimeMinWidth);
+    final showTime = time.isNotEmpty && roomForTime;
+    // U-1：跨天区间任务在月格里靠**虚线下划线**标识（零宽度成本，不挤标题），
+    // 已完成仍优先用删除线（完成态是更强语义）。
+    final spanMark = dense && _isSpanTask(task) && !done;
+    final double chipVertical = dense ? 2 : 7;
+    final title = Text(task.title.isNotEmpty ? task.title : '(无标题)',
+        // U2（v2.9.0 审计）：列表 / 日程视图放宽到 2 行，与任务列表、看板卡片
+        // 口径统一（原先此处与任务列表都是 1 行，长标题只剩首行）。
+        // 月视图的密集条（dense）保持 1 行：格子高度固定，2 行会溢出。
+        maxLines: dense ? 1 : 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+            fontSize: dense ? 10 : 13,
+            fontWeight: FontWeight.w500,
+            color: done ? ext.meta : onBg,
+            decoration: done
+                ? TextDecoration.lineThrough
+                : (spanMark ? TextDecoration.underline : null),
+            decorationStyle:
+                spanMark ? TextDecorationStyle.dashed : null,
+            decorationColor: spanMark ? ext.meta : null));
+    final timeText = Padding(
+      padding: EdgeInsets.only(left: dense ? 4 : 0, top: dense ? 0 : 2),
+      child: Text(time,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: dense ? 9 : 11, color: ext.meta)),
+    );
+    // P2-1′（v3.2.9 审计）：周视图（非 dense）改为「标题一行、时刻一行」。
+    //
+    // 旧实现把时刻放在标题后面的同一个 `Row` 里：`Row` 先按无界宽度量非 flex
+    // 的时刻标签，`Expanded` 的标题只能吃剩余宽度。周列固定 132dp（内宽约
+    // 104dp），一个「09:15-10:00」在 Arial 下就要 61.5dp，加 9dp 色点、6dp 间距、
+    // 16dp 内边距后标题只剩 17.5dp（默认字号，约 1 个字）；textScale 1.5 起标题
+    // 宽度归零并横向溢出（实测 12px / 41px）。时间换到第二行后标题独占整行，
+    // 与月格「标题优先」的结构同源，且时刻仍然完整可见。
     final child = Container(
       width: double.infinity,
       margin: const EdgeInsets.only(bottom: 2),
       padding: EdgeInsets.symmetric(
-          horizontal: dense ? 4 : 8, vertical: dense ? 2 : 7),
+          horizontal: dense ? 4 : 8, vertical: chipVertical),
       decoration: BoxDecoration(
         color: done ? Colors.transparent : pColor.withAlpha(26),
         borderRadius: BorderRadius.circular(6),
         border: Border.all(color: pColor.withAlpha(done ? 50 : 110), width: 1),
       ),
-      child: Row(
-        children: [
-          if (!dense)
-            Container(
-                width: 9,
-                height: 9,
-                decoration: BoxDecoration(
-                    color: pColor, borderRadius: BorderRadius.circular(2))),
-          if (!dense) const SizedBox(width: 6),
-          Expanded(
-            child: Text(task.title.isNotEmpty ? task.title : '(无标题)',
-                // U2（v2.9.0 审计）：列表 / 日程视图放宽到 2 行，与任务列表、看板卡片
-                // 口径统一（原先此处与任务列表都是 1 行，长标题只剩首行）。
-                // 月视图的密集条（dense）保持 1 行：格子高度固定，2 行会溢出。
-                maxLines: dense ? 1 : 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    fontSize: dense ? 10 : 13,
-                    fontWeight: FontWeight.w500,
-                    color: done ? ext.meta : onBg,
-                    decoration: done ? TextDecoration.lineThrough : null)),
-          ),
-          if (showTime)
-            Padding(
-              padding: const EdgeInsets.only(left: 4),
-              child: Text(time,
-                  style: TextStyle(fontSize: dense ? 9 : 11, color: ext.meta)),
+      child: dense
+          ? Row(
+              children: [
+                Expanded(child: title),
+                if (showTime) timeText,
+              ],
+            )
+          : Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                          color: pColor,
+                          borderRadius: BorderRadius.circular(2))),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      title,
+                      if (showTime) timeText,
+                    ],
+                  ),
+                ),
+              ],
             ),
-        ],
-      ),
     );
 
     if (done) return child; // 该日已完成不可拖拽改期
@@ -790,9 +855,19 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 splashRadius: 18,
                 tooltip: '上一周',
               ),
-              Text('${start.month}月${start.day}日 - ${days[6].month}月${days[6].day}日',
-                  style: TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.bold, color: onBg)),
+              // P2-1′（v3.2.9 审计）：周导航日期收进 Flexible + 省略号。旧实现
+              // 是无界 Text：textScale 2.0 时「12月13日 - 12月19日」+ 两个 48dp
+              // 图标按钮在 292dp 内横向溢出 228px（周视图整个后退一步到「大字号
+              // 必溢出」）。日期换行没有意义，省略号 + 翻周按钮已足够定位。
+              Flexible(
+                child: Text(
+                    '${start.month}月${start.day}日 - ${days[6].month}月${days[6].day}日',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontSize: 15, fontWeight: FontWeight.bold, color: onBg)),
+              ),
               IconButton(
                 onPressed: () => _shiftWeek(1),
                 icon: Icon(Symbols.chevron_right, size: 22, color: onBg),
@@ -946,8 +1021,15 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   children: [
                     Icon(Symbols.schedule, size: 10, color: ext.meta),
                     const SizedBox(width: 2),
-                    Text('计划 ${_planLabel(planMin)}',
-                        style: TextStyle(fontSize: 10, color: ext.meta)),
+                    // P2-1′（v3.2.9 审计）：与月格同一处口径——文案必须可压缩。
+                    // 旧实现是无界 Text，textScale 2.0 时「计划 45分」+ 图标在
+                    // 116dp 列宽内横向溢出 18px（周列逐列重复黄黑条纹）。
+                    Flexible(
+                      child: Text('计划 ${_planLabel(planMin)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 10, color: ext.meta)),
+                    ),
                   ],
                 ),
               ),
@@ -1481,9 +1563,24 @@ String calendarRowSubtitle(Task task, {DateTime? day}) {
   // 跨天任务在弹层里仍要写清楚「这是区间带哪一段」——任务条显示日期带或
   // 「当天这次循环」，副标题沿用同一分支；非区间任务走 [calendarTimeLabel]。
   // [day] 为空（旧调用 / 单测）时保持 v3.2.6 的行为。
-  final time = (_isSpanTask(task) && day != null)
-      ? calendarChipTimeLabel(task, day: day)
-      : calendarTimeLabel(task, day: day);
+  //
+  // P3-3′（v3.2.9 审计）：**非重复跨天任务**在此前把「当天截止时刻」整段丢掉。
+  // 弹层标题已经写了「M月d日」，副标题再显示「12/18-12/20」是冗余，而用户真正
+  // 需要的是「当天 18:00 截止」——只能进详情页看。现在拼成
+  // 「区间 · 截止 HH:mm」；重复任务在其循环日仍走「当天这次循环」的时刻
+  // （P3-6 口径不倒退），纯日期形态的截止（23:59 / 00:00）不加多余后缀。
+  final String time;
+  if (_isSpanTask(task) && day != null) {
+    final band = calendarChipTimeLabel(task, day: day);
+    final end = task.dueDate!;
+    final cycleToday = task.isRepeating && task.repeatsOn(day);
+    final endLabel = _hasTime(end) ? DateFormat('HH:mm').format(end) : '';
+    time = (cycleToday || endLabel.isEmpty || band.contains(endLabel))
+        ? band
+        : '$band · $endLabel 截止';
+  } else {
+    time = calendarTimeLabel(task, day: day);
+  }
   return time.isEmpty ? task.category.label : '${task.category.label} · $time';
 }
 
@@ -1549,6 +1646,14 @@ List<Task> monthCellOrderedTasks(List<Task> tasks) => [
 /// 上限渲染是标准做法（不改变页面其它区域与其余日历视图的字号）。
 const double kMonthCellMaxScale = 1.2;
 
+/// U-1（v3.2.9 审计）：月格任务条渲染时刻标签所需的最小格宽。
+///
+/// 360dp 屏的月格约 41.7dp（内宽约 30dp），「10:00」在系统字体下要约 24dp，
+/// 强塞必然把标题挤成 0 宽——所以手机竖屏继续只显示标题（区间任务用虚线下划线
+/// 标识，见 [_taskChip]）。格宽达到本阈值（平板 / 横屏 / 大屏分栏）后时刻排到
+/// 标题右侧仍能留下足够标题宽，此时才渲染，恢复「10:00 截止」与「全天」的区分。
+const double kMonthCellTimeMinWidth = 96;
+
 /// 月格实际生效的字号系数（P3-4，v3.2.8 审计）。
 ///
 /// 高度与内容必须按**同一个**系数计算：旧实现 `monthCellExtent` 用
@@ -1585,6 +1690,14 @@ class MonthCellMetrics {
 
   static const double _lineHeight = 1.5;
 
+  /// P2-3′（v3.2.9 审计）：行数取整的容差（dp）。
+  ///
+  /// 高度估算与实际字形度量总有零点几 dp 的出入：审计探针实测格内高 84.999
+  /// 时 `metaRows` 直接算成 0（「差 0.001dp 就整行消失」），而 85.0 时为 1。
+  /// 这种刀锋判据会让「今日 / 非今日」这种本该一致的格子在临界点上分叉。
+  /// 容差按下取整前补齐：多估的 ≤0.5dp 由外层 `FittedBox(scaleDown)` 兜底。
+  static const double _fitTolerance = 0.5;
+
   /// 日期数字行（12px）。
   static const double dateFontSize = 12;
 
@@ -1615,14 +1728,14 @@ class MonthCellMetrics {
 
   /// 放得下的任务条数（0..[maxChips]）。
   int get chipsFit {
-    final n = (_bodyHeight / chipHeight).floor();
+    final n = ((_bodyHeight + _fitTolerance) / chipHeight).floor();
     return n.clamp(0, maxChips);
   }
 
   /// 任务条之后还能放几行元信息（0..[maxMetaRows]）。
   int get metaRows {
     final rest = _bodyHeight - chipsFit * chipHeight;
-    final n = (rest / metaRowHeight).floor();
+    final n = ((rest + _fitTolerance) / metaRowHeight).floor();
     return n < 0 ? 0 : (n > maxMetaRows ? maxMetaRows : n);
   }
 }
@@ -1636,6 +1749,10 @@ class MonthCellMetrics {
 /// 代价（如实记录）：默认字号下格子由「正方形（= 格宽 41.7dp）」变为约 94dp
 /// —— 月视图从此需要少量滚动。这是「标题不被挤成 0 宽 + 内容不溢出」的必然
 /// 代价；若后续要压回一屏，应减少 `maxChips` 而不是回到「格宽 = 格高」。
+///
+/// P2-3′（v3.2.9 审计）：今日 2px 边框已改画在 `foregroundDecoration`（不内缩
+/// 子节点），因此本函数**不需要**为「今天」额外加高——所有日期的格内可用高
+/// 现在完全相同，高度模型与实际渲染重新同源。
 double monthCellExtent(BuildContext context, double cellWidth) {
   final scale = monthCellScale(context);
   final need = MonthCellMetrics.dateFontSize * scale * 1.5 +

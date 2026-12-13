@@ -4582,6 +4582,21 @@ class TaskProvider extends ChangeNotifier {
     return _persist();
   }
 
+  /// P3-4′（v3.2.9 审计）：[skipOccurrence] 清掉的完成态**撤销凭据**（会话级，不落盘）。
+  ///
+  /// 跳过与完成在同一「日」上互斥（P2-1，v2.9.1：先勾完成再跳过会双态并存），
+  /// 所以 `skipOccurrence` 必须经 [_clearDoneFor] 清掉当天的 `doneDates`、并把
+  /// 任务级 `status` / `completedAt` 一起复位。但 `unskipOccurrence` 原本只删
+  /// `skipDates`——「撤销跳过」拿不回完成记录，统计与连续天数凭空少一天，
+  /// 与「跳过 ≠ 完成、互不影响连续天数」的文案承诺相反（一次误触即不可逆）。
+  ///
+  /// 这里把被清掉的三处完成字段按 `任务 id|yyyy-MM-dd` 暂存在内存里，
+  /// `unskipOccurrence` 时一并还原。只存内存的理由：撤销窗口是 10 秒，
+  /// 重启后不存在「还能撤销的跳过」，不新增任何持久字段、零迁移。
+  final Map<String, ({TaskStatus status, DateTime? completedAt})>
+      _skippedCompletionUndo =
+      <String, ({TaskStatus status, DateTime? completedAt})>{};
+
   /// 本次跳过：把 [day]（默认今天）追加进任务的 [Task.skipDates]。
   /// 跳过 ≠ 完成——当天不出现、不打卡、不影响连续天数；次日恢复正常。
   /// 对 interval 重复任务额外重排提醒，避免「跳过当天仍弹提醒」。
@@ -4606,7 +4621,17 @@ class TaskProvider extends ChangeNotifier {
     // P2-1（v2.9.1 审计）：反方向也要互斥——跳过某日时清掉同一日的完成记录
     // （含「今天已完成」的完成态复位）。否则「先勾完成、再点本次跳过」同一天双态并存，
     // 与 P3-3 声称消除的症状完全相同，只是入口相反。
-    updated = _clearDoneFor(updated, DateTime(d.year, d.month, d.day));
+    //
+    // P3-4′（v3.2.9 审计）：清之前先按 [skipOccurrence] 的「撤销凭据」口径留底，
+    // 由 [unskipOccurrence] 还原——否则「撤销跳过」拿不回完成记录。
+    final day0 = DateTime(d.year, d.month, d.day);
+    if (_tasks[i].isDoneOn(day0)) {
+      _skippedCompletionUndo['$taskId|$ymd'] = (
+        status: _tasks[i].status,
+        completedAt: _tasks[i].completedAt,
+      );
+    }
+    updated = _clearDoneFor(updated, day0);
     _tasks[i] = updated;
     // P2-2：此前只有 interval 重排提醒——「每天 07:00 喝水」点「本次跳过」后
     // 列表层生效、07:00 提醒照响，与 occurrence_sheet 的「已跳过」标记自相矛盾。
@@ -4637,18 +4662,38 @@ class TaskProvider extends ChangeNotifier {
     final isToday =
         d.year == now.year && d.month == now.month && d.day == now.day;
     final ymd = _ymd(DateTime(d.year, d.month, d.day));
+    final dayOnly = DateTime(d.year, d.month, d.day);
     if (!_tasks[i].skipDates.contains(ymd)) return true; // 未跳过，幂等
     // F-7：顺带把已过期的跳过日期一并清掉（历史版本可能留下超期条目）。
     final remaining =
         _tasks[i].skipDates.where((s) => s != ymd).toList();
-    final updated = _tasks[i].copyWith(
+    var updated = _tasks[i].copyWith(
       skipDates: Task.pruneHistory(remaining, d) ?? remaining,
     );
+    // P3-4′（v3.2.9 审计）：还原 [skipOccurrence] 清掉的完成态——撤销跳过必须
+    // 与跳过**严格互逆**。旧实现只删 skipDates，完成记录（doneDates 当日、
+    // 任务级 status / completedAt）永久丢失，统计与连续天数少一天，
+    // 而横幅承诺的正是「撤销」。
+    final undone = _skippedCompletionUndo.remove('$taskId|$ymd');
+    final restoredDone = undone != null;
+    if (undone != null) {
+      updated = updated.copyWith(
+        doneDates: _withDoneDate(updated, true, dayOnly),
+        status: undone.status,
+        completedAt: undone.completedAt,
+      );
+    }
     _tasks[i] = updated;
     // P2-2（v3.0.4 审计）：同 skipOccurrence，仅今日变更才撤当前调度。
+    // P3-4′：还原为「已完成」的日子要按完成态重排（当天不再响重复提醒），
+    // 否则撤销跳过后任务显示已完成、提醒却照响。
     if (updated.isRepeating) {
-      if (isToday) _cancelRemindersFor(updated.id);
-      _scheduleRemindersFor(updated);
+      if (restoredDone) {
+        _rescheduleRepeatOnCompletion(updated, cancelCurrent: isToday);
+      } else {
+        if (isToday) _cancelRemindersFor(updated.id);
+        _scheduleRemindersFor(updated);
+      }
     }
     notifyListeners();
     if (forceUnskipPersistFailForTest) {
