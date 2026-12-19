@@ -209,7 +209,17 @@ class TaskDetailScreen extends StatelessWidget {
     // 非循环日点「本次跳过」会向 skipDates 塞一个当天无意义的日期——当时看不出问题，
     // 但日后规则改成覆盖该日时会被永久静默跳过，且用户被「已跳过今天这一次」的
     // 成功文案误导（假成功）。这里据此禁用按钮并改文案。
-    final canSkipToday = task.isRepeating && task.occursOnIgnoringSkip(DateTime.now());
+    //
+    // P3-2″（v3.3.0 审计）：**已完成**的今天同样不能再「跳过 / 仅此一次改期」。
+    // P3-4′ 上一轮只改了 occurrence_sheet 的菜单与 `_skip` 兜底，详情页这两个
+    // 入口原样保留：点击 → skipOccurrence 走 _clearDoneFor 清掉当天 doneDates /
+    // status / completedAt，10 秒撤销错过即永久丢失当天完成记录，与预览弹层
+    // 「已完成行隐藏这两个入口」的口径矛盾。这里与弹层同一判据（isDoneOn）。
+    final now = DateTime.now();
+    final isRepeatingToday =
+        task.isRepeating && task.occursOnIgnoringSkip(now);
+    final doneToday = isRepeatingToday && task.isDoneOn(now);
+    final canSkipToday = isRepeatingToday && !doneToday;
     // P3-2（v3.0.1 审计）：暂停展示一次性取齐——推导态每次调用都全量扫
     // 3 年窗口，build 内只算一次、下方「恢复循环」按钮复用局部值。
     final pause = task.pauseDisplay;
@@ -530,7 +540,11 @@ class TaskDetailScreen extends StatelessWidget {
                               }
                             : null,
                         icon: const Icon(Symbols.skip_next, size: 18),
-                        label: Text(canSkipToday ? '本次跳过' : '今天不是循环日'),
+                        // P3-2″（v3.3.0 审计）：已完成时明确说明不可点的原因
+                        // （与「今天不是循环日」同款——按钮本身给出理由）。
+                        label: Text(canSkipToday
+                            ? '本次跳过'
+                            : (doneToday ? '今天已完成' : '今天不是循环日')),
                       ),
                       // T2-5（v2.9.2 功能增强）：暂停重复直到所选日期——把
                       // [今天, 所选日] 内的全部循环日一次性写入 skipDates，
@@ -695,6 +709,19 @@ class TaskDetailScreen extends StatelessWidget {
                       ),
                       OutlinedButton.icon(
                         onPressed: () async {
+                          // P3-2″（v3.3.0 审计）：仅此一次改期内部同样调
+                          // skipOccurrence（会清掉原日完成记录）。今天已完成时
+                          // 不放行，先提示用户取消完成——与「本次跳过」禁用同口径，
+                          // 但此处按钮保持可点以便给出明确原因（禁用无说明更难懂）。
+                          if (doneToday) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('今天已完成，请先取消完成再改期'),
+                                duration: Duration(seconds: 3),
+                              ),
+                            );
+                            return;
+                          }
                           // U2-2（v2.9.1 审计）：下面 pop 与提示都发生在 await 之后，
                           // 而本页 pop 后 BuildContext 即失效——先（await 之前）把
                           // Navigator / ScaffoldMessenger 取下来，避免跨异步间隙使用

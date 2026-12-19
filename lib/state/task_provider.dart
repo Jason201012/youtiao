@@ -2952,6 +2952,8 @@ class TaskProvider extends ChangeNotifier {
       _editUndoLog.clear();
       _deleteUndoLog.clear();
       _mergeUndoLog.clear(); // P3-6（v3.1.0 审计）：合并撤销同样随重载作废
+      // P3-1″（v3.3.0 审计）：整库重载 → 跳过撤销凭据全部作废。
+      _skippedCompletionUndo.clear();
       _tasks
         ..clear()
         ..addAll(loadedTasks);
@@ -3574,6 +3576,7 @@ class TaskProvider extends ChangeNotifier {
     _editUndoLog.clear();
     _deleteUndoLog.clear();
     _mergeUndoLog.clear(); // P3-6（v3.1.0 审计）：合并撤销同样作废
+    _skippedCompletionUndo.clear(); // P3-1″（v3.3.0 审计）：清空示例 → 凭据作废
     NotificationService.instance.cancelTrashExpireNotice(); // P1-12：首启清空时取消预告
     _recomputeIdSeq(); // 重置自增 id 起点（空库 → 8 起）
     notifyListeners();
@@ -4234,7 +4237,13 @@ class TaskProvider extends ChangeNotifier {
     // P2-1（v2.9.1 审计）：完成与跳过互斥——看板拖拽 / 点击是首页勾选之外的
     // 另一个完成入口，此前同样只写 doneDates 不清当日 skipDates，导致同一天双双
     // 命中（撤销跳过后 `isDoneOn` 仍判完成、提醒不回弹）。
-    if (s == TaskStatus.done) next = _clearSkipFor(next, now);
+    if (s == TaskStatus.done) {
+      next = _clearSkipFor(next, now);
+      // P3-1″（v3.3.0 审计）：完成态改写会清掉当天的跳过 —— 那张「跳过时
+      // 被清掉的完成态」凭据随之过期，必须同步作废，否则下一次撤销跳过会
+      // 把这份旧完成态复活（统计 / 连续天数虚增）。
+      _dropSkipUndoFor(id, now);
+    }
     _tasks[i] = next;
     if (_tasks[i].isRepeating) {
       _rescheduleRepeatOnCompletion(_tasks[i]);
@@ -4318,6 +4327,8 @@ class TaskProvider extends ChangeNotifier {
   void _installTaskSnapshot(Task snapshot, int i,
       {bool keepSnooze = false, bool keepRepeatSlots = false}) {
     _tasks[i] = snapshot;
+    // P3-1″（v3.3.0 审计）：整体快照覆写后，快照之前的跳过凭据不再对应当前状态。
+    _dropSkipUndoForTask(snapshot.id);
     // 与 setStatus 保持同一套副作用口径：状态变了，提醒与重复锚点要跟着重排。
     // P2-4（v2.9.6 审计）：先撤在途，再重排。
     // U3-3（v3.0.4 审计）：重复任务分支此前在 _rescheduleRepeatOnCompletion 内
@@ -4371,7 +4382,11 @@ class TaskProvider extends ChangeNotifier {
     // 「本次跳过」后再勾选完成会同时命中 doneDates 与 skipDates：撤销跳过后当天仍被
     // `isDoneOn` 判为已完成、提醒不回弹、完成统计虚计（状态机矛盾，用户可见的 UI 说谎）。
     // 这里与弹层同口径：勾选完成时原子移除当日的「跳过一次」。
-    if (willDone) next = _clearSkipFor(next, now);
+    if (willDone) {
+      next = _clearSkipFor(next, now);
+      // P3-1″（v3.3.0 审计）：同 setStatus —— 完成清掉跳过时作废过期凭据。
+      _dropSkipUndoFor(id, now);
+    }
     _tasks[i] = next;
     // 重复任务完成/取消完成：重排重复提醒。当天已完成则跳过今日（不弹今天提醒），
     // 否则照常挂今日；同一通知 id 覆盖掉旧闹钟。
@@ -4484,6 +4499,8 @@ class TaskProvider extends ChangeNotifier {
       doneDates: doneDates,
     );
     _tasks[i] = restored;
+    // P3-1″（v3.3.0 审计）：完成态已被显式恢复，该日的旧跳过凭据不再适用。
+    _dropSkipUndoFor(taskId, day);
     final now = DateTime.now();
     final isToday =
         day.year == now.year && day.month == now.month && day.day == now.day;
@@ -4528,6 +4545,8 @@ class TaskProvider extends ChangeNotifier {
       completedAt: isToday ? now : cur.completedAt,
     );
     _tasks[i] = _clearSkipFor(next, d);
+    // P3-1″（v3.3.0 审计）：标记完成清掉该日跳过时同步作废旧凭据。
+    _dropSkipUndoFor(taskId, d);
     if (_tasks[i].isRepeating) {
       // P2-2（v3.0.4 审计）：仅今日变更才撤当前调度——未来日标记完成不再波及
       // 今日展示中的提醒 / 挂起的 snooze / 确认条（snooze 撤得掉、不重建，
@@ -4597,6 +4616,23 @@ class TaskProvider extends ChangeNotifier {
       _skippedCompletionUndo =
       <String, ({TaskStatus status, DateTime? completedAt})>{};
 
+  /// P3-1″（v3.3.0 审计）：作废某任务某日的「跳过撤销凭据」。
+  ///
+  /// 凭据只在「该日仍处于由 [skipOccurrence] 造成的跳过态」时才有意义：
+  /// 完成态改写（[_clearSkipFor] 的三处调用）、整体快照回滚、暂停恢复清掉的
+  /// 跳过日、任务被删除 / 整库重载，都会让旧凭据过期——旧实现只在
+  /// [unskipOccurrence] 里 remove，旁路清掉跳过后凭据残留，下一次「撤销跳过」
+  /// 会把早已取消的完成态凭空写回任务（`completedAt` 还是上一次的时间）。
+  void _dropSkipUndoFor(String taskId, DateTime day) {
+    _skippedCompletionUndo.remove('$taskId|${_ymd(day)}');
+  }
+
+  /// P3-1″：作废某任务**全部日期**的跳过撤销凭据（任务移除 / 整任务快照覆写）。
+  void _dropSkipUndoForTask(String taskId) {
+    final prefix = '$taskId|';
+    _skippedCompletionUndo.removeWhere((k, _) => k.startsWith(prefix));
+  }
+
   /// 本次跳过：把 [day]（默认今天）追加进任务的 [Task.skipDates]。
   /// 跳过 ≠ 完成——当天不出现、不打卡、不影响连续天数；次日恢复正常。
   /// 对 interval 重复任务额外重排提醒，避免「跳过当天仍弹提醒」。
@@ -4630,6 +4666,12 @@ class TaskProvider extends ChangeNotifier {
         status: _tasks[i].status,
         completedAt: _tasks[i].completedAt,
       );
+    } else {
+      // P3-1″（v3.3.0 审计）：本次跳过**没有**清掉任何完成态 → 该日不得留下
+      // 可被 unskipOccurrence 还原的凭据。旧实现在「跳过完成日 → 再完成
+      // （_clearSkipFor 清掉跳过但凭据残留）→ 取消完成 → 再次跳过（未完成，
+      // 不覆盖凭据）→ 撤销跳过」序列里，会把第一次的旧完成态复活。
+      _skippedCompletionUndo.remove('$taskId|$ymd');
     }
     updated = _clearDoneFor(updated, day0);
     _tasks[i] = updated;
@@ -4802,6 +4844,14 @@ class TaskProvider extends ChangeNotifier {
       }
       notifyListeners();
       return _persist();
+    }
+    // P3-1″（v3.3.0 审计）：恢复循环会把窗口内的跳过日直接清掉（不再「撤销
+    // 跳过」），这些日子的跳过撤销凭据随之过期，一并作废——否则之后手动跳过
+    // 同一天再撤销，会把暂停前那次旧完成态复活。
+    for (final s in src.skipDates) {
+      if (!remaining.contains(s)) {
+        _skippedCompletionUndo.remove('$taskId|$s');
+      }
     }
     _tasks[i] = src.copyWith(
       skipDates: Task.pruneHistory(remaining, now) ?? remaining,
@@ -5840,6 +5890,9 @@ class TaskProvider extends ChangeNotifier {
     for (final i in sortedIdx.reversed) {
       final r = _tasks.removeAt(i);
       _cancelRemindersFor(r.id);
+      // P3-1″（v3.3.0 审计）：任务移出活动列表 → 其跳过撤销凭据一并作废
+      // （删除 / 回收站 / 整库恢复后同 id 不应再命中旧凭据）。
+      _dropSkipUndoForTask(r.id);
       _trash.insert(0, r.copyWith(deletedAt: DateTime.now()));
     }
     final batch = sortedIdx.map((i) => toRemove[i]!).toList(); // 升序
@@ -6075,6 +6128,8 @@ class TaskProvider extends ChangeNotifier {
     _tasks.removeWhere((t) => t.id == id);
     if (_tasks.length == before) return true; // 不存在，幂等
     _cancelRemindersFor(id);
+    // P3-1″（v3.3.0 审计）：任务移除 → 跳过撤销凭据一并作废。
+    _dropSkipUndoForTask(id);
     // 与 permanentDelete 同口径：作废删除撤销缓冲中的对应项，避免「先撤销移除、
     // 再点删除撤销」把已清理附件的任务复活成「文件不存在」。
     _dropFromUndoBuffer(id);
@@ -6102,6 +6157,7 @@ class TaskProvider extends ChangeNotifier {
   Future<bool> permanentDelete(String id) async {
     if (!_trash.any((t) => t.id == id)) return false;
     _trash.removeWhere((t) => t.id == id);
+    _dropSkipUndoForTask(id); // P3-1″（v3.3.0 审计）：彻底删除后凭据作废
     _pruneMitIds([id]); // P3-1（v3.1.3 审计）：不可撤销的删除清掉悬空 MIT id
     _cancelRemindersFor(id);
     // P2-22：彻底删除后必须作废删除撤销缓冲中的对应项。此前 permanentDelete /
@@ -6125,6 +6181,7 @@ class TaskProvider extends ChangeNotifier {
     final ids = _trash.map((t) => t.id).toList();
     for (final id in ids) {
       _cancelRemindersFor(id);
+      _dropSkipUndoForTask(id); // P3-1″（v3.3.0 审计）：清空回收站 → 凭据作废
     }
     _trash.clear();
     _pruneMitIds(ids); // P3-1（v3.1.3 审计）：同上，清空回收站清掉悬空 MIT id
@@ -6211,6 +6268,8 @@ class TaskProvider extends ChangeNotifier {
     _editUndoLog.clear();
     _deleteUndoLog.clear();
     _mergeUndoLog.clear(); // P3-6（v3.1.0 审计）：合并撤销同上作废
+    // P3-1″（v3.3.0 审计）：整库覆盖恢复 → 跳过撤销凭据全部作废。
+    _skippedCompletionUndo.clear();
     // P1-2：恢复后统一按标题重算拼音首字母（旧版备份 pinyinInitials 多为空串，
     // 直接采用会导致恢复后拼音搜索静默失效），保证搜索始终可用。
     // A4（v3.1.1 功能增强）：全拼同口径重算——旧备份无 pinyinFull 时一并补齐，

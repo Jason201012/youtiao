@@ -270,6 +270,13 @@ class SheetMessageHostState extends State<SheetMessageHost> {
     _current = null;
     _currentDeadline = null;
     if (!mounted) return;
+    // U-2″（v3.3.0 审计）：队列为空 → 清空槽位并复位实测横幅高。旧实现只在
+    // 下次实测回调里覆盖，长文案（2.0 字号约 200dp）结束、下一条短消息
+    // （56dp）入树的首帧仍按 200dp 预留，下一帧才收回，动画帧里表现为一次
+    // 约 16ms 的跳动。复位后下一条消息首帧退回默认预留。
+    // 队列非空（长 → 短排队切换）同理：实测高度只属于刚收起的这条消息，
+    // 进入下一条前先复位，由新一轮测量回写。
+    _bannerHeight = null;
     if (_queue.isEmpty) {
       if (_message != null) {
         setState(() {
@@ -301,6 +308,9 @@ class SheetMessageHostState extends State<SheetMessageHost> {
   /// P3-1′（v3.2.9 审计）：横幅实测高度回写——预留高度与横幅同源。
   void _onBannerMeasured(Size size) {
     if (!mounted) return;
+    // U-2″（v3.3.0 审计）：横幅已收起后到达的陈旧测量（排到帧后的回调）不再
+    // 回写——否则刚在 _advance 里复位的 _bannerHeight 会被旧高度重新填上。
+    if (_message == null) return;
     final h = size.height;
     if (_bannerHeight != null && (_bannerHeight! - h).abs() < 0.5) return;
     setState(() => _bannerHeight = h);
