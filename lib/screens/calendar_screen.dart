@@ -582,16 +582,27 @@ class _CalendarScreenState extends State<CalendarScreen> {
             final plusNatural = hidden > 0
                 ? _singleLineTextWidth(lctx, plusText, plusStyle)
                 : 0.0;
-            final plusCharWidth = hidden > 0
-                ? _singleLineTextWidth(lctx, '+', plusStyle)
-                : 0.0;
-            // 放不下两位数的 +N 时缩略为「+」（含义「还有更多」）；若连「+」
-            // 都放不下仍用完整文案，由外层 FittedBox 缩到剩余宽内（不挤压日期）。
+            // 放不下两位数 / 三位数的 +N 时，仍表达「还有 ≥9 条」而不是退化回
+            // 毫无数量语义的裸 +；连 + 都放不下（极端窄格 + 大字号）仍渲染 +，
+            // 由外层 FittedBox 轻微等比缩小（不挤压日期数字）。
+            //
+            // U-1（v3.3.2 审计）：旧实现在 +10 放不下时直接退回裸「+」（360dp
+            // 1.0× / 2.0× 与 411dp 2.0× 全丢数量语义），第三分支却退回完整「+10」
+            // 交给 FittedBox 缩放——320dp 2.0× 被压到 5.5×4.3dp 几乎不可辨。
+            // 现在：
+            //   · 完整 +N 放得下 → 原样；
+            //   · 两位数以上（hidden ≥ 10）且「9+」放得下 → 显示「9+」（约
+            //     10.8–12.8dp，360dp 1.0× 内宽可容纳）；
+            //   · 其余 → 「+」，放不下则等比轻缩。
             final plusDisplay = hidden == 0
                 ? ''
                 : plusNatural <= plusMaxWidth
                     ? plusText
-                    : (plusCharWidth <= plusMaxWidth ? '+' : plusText);
+                    : (hidden >= 10 &&
+                            _singleLineTextWidth(lctx, '9+', plusStyle) <=
+                                plusMaxWidth)
+                        ? '9+'
+                        : '+';
             return FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.topLeft,
@@ -649,6 +660,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           Padding(
                             padding: const EdgeInsets.only(left: 2),
                             child: ConstrainedBox(
+                              key: ValueKey(
+                                  'cal-month-plus-${date.year}-${date.month}-${date.day}'),
                               constraints:
                                   BoxConstraints(maxWidth: plusMaxWidth),
                               child: FittedBox(

@@ -467,8 +467,13 @@ void main() {
       await tester.tap(find.text('仅此一次改期'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(find.text('今天已跳过，请先撤销跳过再改期'), findsOneWidget,
-          reason: 'P3-3‴：今天已跳过时改期会为已跳过实例新建副本，并让撤销解掉早先的跳过');
+      expect(
+          find.text('今天已跳过，请先点按「已跳过至 '
+              '${today.month}/${today.day}」恢复再改期'),
+          findsOneWidget,
+          reason: 'P3-3‴：今天已跳过时改期会为已跳过实例新建副本，并让撤销解掉早先的跳过；'
+              'U-2（v3.3.2 审计）：提示改指同屏「已跳过至 M/d，点按恢复」按钮（旧提示'
+              '「请先撤销跳过」指向屏幕上不存在的名字）');
       expect(find.byType(DatePickerDialog), findsNothing,
           reason: 'P3-3‴：被拦截后不得打开日期选择器');
       expect(p.byId('r')!.skipDates, contains(todayKey),

@@ -51,6 +51,19 @@ typedef AutoBackupEncryptOutcome = ({
   String? note,
 });
 
+/// P3-2（v3.3.2 审计）：`rescheduleOnceOccurrence` 成功路径清掉的原日完成态快照。
+///
+/// 旧实现在成功路径直接作废跳过撤销凭据（P3-1″）：此后 10 秒撤销只做
+/// `discardTask(copy)` + `unskipOccurrence(origDay)`，只能拿到「未完成、未跳过」，
+/// 当天的 `doneDates` / `completedAt` / `status` 永久丢失。现在由调用方把本快照
+/// 回传给 [TaskProvider.unskipOccurrence] 的 `restoreDone`（仅 UI 撤销闭包持有，
+/// 不落盘、不给通用跳过撤销用，避免「旧完成复活」）。
+typedef RescheduleCompletionSnapshot = ({
+  TaskStatus status,
+  DateTime? completedAt,
+  List<String> doneDates,
+});
+
 /// 内存状态 + shared_preferences 持久化（任务列表与开关设置落盘，重启不丢）
 class TaskProvider extends ChangeNotifier {
   static const String _kTasks = 'tasks';
@@ -4696,7 +4709,13 @@ class TaskProvider extends ChangeNotifier {
   /// UI 对用户说谎。方法内部同样重排提醒，避免撤销后当天提醒仍被跳过。
   ///
   /// P2-2（v3.0.7 审计）：同 [skipOccurrence] 透传落盘结果。
-  Future<bool> unskipOccurrence(String taskId, {DateTime? day}) async {
+  ///
+  /// P3-2（v3.3.2 审计）：可选 [restoreDone] 为 `rescheduleOnceOccurrence` 成功
+  /// 返回的原日完成态快照——供其 10 秒撤销把 [skipOccurrence] 清掉的完成记录
+  /// 一并还原（成功路径已作废通用跳过撤销凭据，普通 `unskipOccurrence` 不传本参数，
+  /// 不会让改期后原日的旧完成复活）。
+  Future<bool> unskipOccurrence(
+      String taskId, {DateTime? day, RescheduleCompletionSnapshot? restoreDone}) async {
     final i = _tasks.indexWhere((t) => t.id == taskId);
     if (i == -1) return false;
     final d = day ?? DateTime.now();
@@ -4705,24 +4724,36 @@ class TaskProvider extends ChangeNotifier {
         d.year == now.year && d.month == now.month && d.day == now.day;
     final ymd = _ymd(DateTime(d.year, d.month, d.day));
     final dayOnly = DateTime(d.year, d.month, d.day);
-    if (!_tasks[i].skipDates.contains(ymd)) return true; // 未跳过，幂等
+    final hadSkip = _tasks[i].skipDates.contains(ymd);
+    if (!hadSkip && restoreDone == null) return true; // 未跳过，幂等
     // F-7：顺带把已过期的跳过日期一并清掉（历史版本可能留下超期条目）。
     final remaining =
         _tasks[i].skipDates.where((s) => s != ymd).toList();
-    var updated = _tasks[i].copyWith(
-      skipDates: Task.pruneHistory(remaining, d) ?? remaining,
-    );
+    var updated = hadSkip
+        ? _tasks[i].copyWith(
+            skipDates: Task.pruneHistory(remaining, d) ?? remaining,
+          )
+        : _tasks[i];
     // P3-4′（v3.2.9 审计）：还原 [skipOccurrence] 清掉的完成态——撤销跳过必须
     // 与跳过**严格互逆**。旧实现只删 skipDates，完成记录（doneDates 当日、
     // 任务级 status / completedAt）永久丢失，统计与连续天数少一天，
     // 而横幅承诺的正是「撤销」。
-    final undone = _skippedCompletionUndo.remove('$taskId|$ymd');
-    final restoredDone = undone != null;
-    if (undone != null) {
+    //
+    // P3-2（v3.3.2 审计）：改期撤销带快照时按快照原样还原（含 doneDates 整体，
+    // 不依赖已被成功路径作废的 _skippedCompletionUndo 凭据）。
+    final stored = _skippedCompletionUndo.remove('$taskId|$ymd');
+    final restoredDone = restoreDone != null || stored != null;
+    if (restoreDone != null) {
+      updated = updated.copyWith(
+        doneDates: restoreDone.doneDates,
+        status: restoreDone.status,
+        completedAt: restoreDone.completedAt,
+      );
+    } else if (stored != null) {
       updated = updated.copyWith(
         doneDates: _withDoneDate(updated, true, dayOnly),
-        status: undone.status,
-        completedAt: undone.completedAt,
+        status: stored.status,
+        completedAt: stored.completedAt,
       );
     }
     _tasks[i] = updated;
@@ -4797,16 +4828,32 @@ class TaskProvider extends ChangeNotifier {
     // `!skipped` 一票否决 → 菜单只剩「撤销跳过」、没有「标记未完成」，
     // 用户无法在这一行取消完成。互斥原则（P2-1，v2.9.1）在暂停入口漏改。
     final todayDone = src.isDoneOn(today);
+    // P3-2‴（v3.3.1 审计）：今天已完成时**不写今天**的跳过——语义上「今天
+    // 做完了，从明天起暂停」。旧实现从 today 起把窗口内循环日无条件写入
+    // skipDates，今天同时命中 doneDates 与 skipDates（双态并存）。
+    //
+    // U-2（v3.3.2 审计）：窗口内**没有任何会被实际跳过的循环日**时（最典型：
+    // 已完成今天 + 终点选今天）整体无操作——不写 pausedUntil、不动 skipDates，
+    // 返回 `(until: null, saved: true)`。旧实现照写 `pausedUntil = 今天` 并返回
+    // 今天，详情页随即显示「已暂停至 M/d，点按恢复」并弹「已暂停」横幅：实际
+    // 一天都没跳过、明天照常恢复，属操作反馈与事实不符。今天已完成时有效窗口
+    // 从明天起算（今天本身不写跳过）。
+    var anySkippedCycleDay = false;
+    for (var d = todayDone ? addCalendarDays(today, 1) : today;
+        !d.isAfter(untilD);
+        d = addCalendarDays(d, 1)) {
+      // 用「忽略跳过」的纯日历判定：已被单独跳过的日子补写无害（集合去重）。
+      if (src.occursOnIgnoringSkip(d)) {
+        anySkippedCycleDay = true;
+        set.add(_ymd(d));
+      }
+    }
+    if (!anySkippedCycleDay) return (until: null, saved: true);
     if (todayDone) {
-      // 今天已完成：既不再写今天，也顺手清掉历史脏数据里同日残留的跳过键
-      // （完成优先），避免暂停入口再次制造 / 保留同日双态。
+      // 今天已完成：顺手清掉历史脏数据里同日残留的跳过键（完成优先），避免
+      // 暂停入口再次制造 / 保留同日双态。
       set.remove(_ymd(today));
       _dropSkipUndoFor(taskId, today);
-    }
-    for (var d = today; !d.isAfter(untilD); d = DateTime(d.year, d.month, d.day + 1)) {
-      if (todayDone && d.isAtSameMomentAs(today)) continue;
-      // 用「忽略跳过」的纯日历判定：已被单独跳过的日子补写无害（集合去重）。
-      if (src.occursOnIgnoringSkip(d)) set.add(_ymd(d));
     }
     final skip2 = set.toList()..sort();
     _tasks[i] = src.copyWith(
@@ -4900,7 +4947,15 @@ class TaskProvider extends ChangeNotifier {
     // 导致「结束重复」后今天仍出现该循环。
     final yesterday = addCalendarDays(DateTime.now(), -1);
     final now = DateTime.now();
-    var ended = _tasks[i].copyWith(
+    final src = _tasks[i];
+    // P3-3（v3.3.2 审计）：暂停窗口写入的 skipDates 键必须随暂停字段一并清除。
+    // 旧实现只清 `pausedUntil`（P3-11），暂停窗口写入的 `[今天, 窗口终点]` 跳过键
+    // 原样残留：暂停到 12/25 → 结束重复 → 重新开启重复后 12/21–12/25 依然被静默
+    // 跳过，详情页退回推导态「已跳过至 12/25」，旧暂停原样复活。清理口径与
+    // [resumeRepeats] 完全一致：只清窗口内键（保留过去历史与窗口外孤立跳过），
+    // 并作废这些键对应的跳过撤销凭据。
+    final windowEnd = src.pausedUntilDate;
+    var ended = src.copyWith(
       repeatUntil: _ymd(yesterday),
       dueDate: null,
       // P3-11（v3.0.0 审计）：结束重复时清暂停窗口字段——旧实现保留
@@ -4909,8 +4964,25 @@ class TaskProvider extends ChangeNotifier {
       pausedUntil: null,
       status: markDone ? TaskStatus.done : null,
       completedAt: markDone ? now : null,
-      doneDates: markDone ? _withDoneDate(_tasks[i], true, now) : null,
+      doneDates: markDone ? _withDoneDate(src, true, now) : null,
     );
+    if (windowEnd != null) {
+      final todayKey = _ymd(DateTime(now.year, now.month, now.day));
+      final endKey = _ymd(windowEnd);
+      final kept = ended.skipDates
+          .where((s) => s.compareTo(todayKey) < 0 || s.compareTo(endKey) > 0)
+          .toList();
+      if (kept.length != ended.skipDates.length) {
+        for (final s in ended.skipDates) {
+          if (!kept.contains(s)) {
+            _skippedCompletionUndo.remove('$taskId|$s');
+          }
+        }
+        ended = ended.copyWith(
+          skipDates: Task.pruneHistory(kept, now) ?? kept,
+        );
+      }
+    }
     if (markDone) {
       // P3-2‴（v3.3.1 审计）：结束并标记完成同样是「完成」写入口，必须与
       // 完成/跳过互斥同口径——旧实现只写 doneDates / status / completedAt，
@@ -4972,7 +5044,8 @@ class TaskProvider extends ChangeNotifier {
         bool missing,
         bool attachmentsDropped,
         bool rollbackFailed,
-        bool unskipSaved
+        bool unskipSaved,
+        RescheduleCompletionSnapshot? doneUndo
       })> rescheduleOnceOccurrence(
     String taskId,
     DateTime newDay, {
@@ -4980,7 +5053,7 @@ class TaskProvider extends ChangeNotifier {
   }) async {
     final src = byId(taskId);
     if (src == null) {
-      return (copy: null, coveredByLoop: false, copyFailed: false, noop: false, missing: true, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true);
+      return (copy: null, coveredByLoop: false, copyFailed: false, noop: false, missing: true, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true, doneUndo: null);
     }
     final orig = origDay ?? DateTime.now();
     final origDay0 = DateTime(orig.year, orig.month, orig.day);
@@ -4991,7 +5064,7 @@ class TaskProvider extends ChangeNotifier {
     // dueDate = 今天的一次性副本——同一天出现两条任务，且副本的提醒时刻（原重复的
     // repeatMinute）多半已过，静默不响。返回 noop 由调用方给出「无需改期」反馈。
     if (target.isAtSameMomentAs(origDay0)) {
-      return (copy: null, coveredByLoop: false, copyFailed: false, noop: true, missing: false, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true);
+      return (copy: null, coveredByLoop: false, copyFailed: false, noop: true, missing: false, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true, doneUndo: null);
     }
     // 1) 防撞（F-2）：目标日是循环日 → 仅 skip 本次，交由原循环覆盖。
     final coveredByLoop = src.repeatsOn(target);
@@ -5002,20 +5075,32 @@ class TaskProvider extends ChangeNotifier {
     // N2-P3-5（v3.2.2 审计）：skipOccurrence 还会清掉当天的完成态（_clearDoneFor），
     // 而 unskipOccurrence 只撤 skipDates。副本写盘失败时若不同时恢复完成态，
     // 「已勾完的今天」会永久变回未完成。这里先留快照，失败分支一并还原。
-    final doneKey = Task.ymdKey(origDay0);
+    // 与 [Task.isDoneOn] / skipOccurrence 的留底判据同源（含 v2.9.0 前
+    // `done && completedAt 同日` 的历史形态，doneDates 为空也要快照）。
     final restoredStatus = src.status;
     final restoredCompletedAt = src.completedAt;
     final restoredDoneDates = src.doneDates.toList();
-    final doneWasCleared = src.doneDates.contains(doneKey);
+    final doneWasCleared = src.isDoneOn(origDay0);
+    // P3-2（v3.3.2 审计）：成功路径作废通用跳过撤销凭据后，改期自己的 10 秒撤销
+    // 需要凭本快照还原原日完成态（仅随返回值交给调用方的撤销闭包）。
+    final RescheduleCompletionSnapshot? doneUndo = doneWasCleared
+        ? (
+            status: restoredStatus,
+            completedAt: restoredCompletedAt,
+            doneDates: restoredDoneDates,
+          )
+        : null;
     await skipOccurrence(taskId, day: origDay0);
     if (coveredByLoop) {
       // P3-1″（v3.3.1 审计）：改期成功即「跳过原日」成为终态，本次跳过留下的
       // 完成态撤销凭据随之过期——旧实现未作废，之后任何 `unskipOccurrence`
       // 都会把已不在原日生效的完成态复活（同一次完成被原日与副本各算一遍）。
+      // P3-2（v3.3.2 审计）：被清掉的完成态改由返回值 [doneUndo] 承载，供撤销
+      // 闭包显式回传；通用 `unskipOccurrence` 不传该参数仍不复活旧完成。
       _dropSkipUndoFor(taskId, origDay0);
       // P3-2（v3.0.8 审计）：coveredByLoop 必须如实带出（此前误回 none 常量、
       // 该位恒 false，UI 把「由原循环覆盖」误读成「已建副本」）。
-      return (copy: null, coveredByLoop: true, copyFailed: false, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true);
+      return (copy: null, coveredByLoop: true, copyFailed: false, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true, doneUndo: doneUndo);
     }
     // 3) 创建一次性副本（repeat=none），dueDate 指向改期后的日期，其余沿用。
     // F-4：副本的提醒时刻必须优先取「该重复原本的提醒时刻」[Task.repeatMinute]，
@@ -5143,7 +5228,7 @@ class TaskProvider extends ChangeNotifier {
           rollbackFailed = true;
         }
       }
-      return (copy: null, coveredByLoop: false, copyFailed: true, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: rollbackFailed, unskipSaved: unskipSaved);
+      return (copy: null, coveredByLoop: false, copyFailed: true, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: rollbackFailed, unskipSaved: unskipSaved, doneUndo: null);
     }
     var attachmentsDropped = false;
     if (src.attachments.isNotEmpty) {
@@ -5164,8 +5249,10 @@ class TaskProvider extends ChangeNotifier {
     // 成功路径从不清凭据：`markOccurrenceDone(今天) → 改期 → unskipOccurrence(今天)`
     // 会把今天的旧完成态复活，而副本已存在（完成被算两遍）。
     // 失败回滚分支（上方）仍保留凭据，由 unskipOccurrence / _restoreOccurrenceCompletion 使用。
+    // P3-2（v3.3.2 审计）：成功路径仍作废通用凭据（防后续任意 unskip 复活旧完成），
+    // 原日完成态由返回值 [doneUndo] 交给本次改期的 10 秒撤销显式还原。
     _dropSkipUndoFor(taskId, origDay0);
-    return (copy: created, coveredByLoop: false, copyFailed: false, noop: false, missing: false, attachmentsDropped: attachmentsDropped, rollbackFailed: false, unskipSaved: true);
+    return (copy: created, coveredByLoop: false, copyFailed: false, noop: false, missing: false, attachmentsDropped: attachmentsDropped, rollbackFailed: false, unskipSaved: true, doneUndo: doneUndo);
   }
 
   int _idSeq = 8;
@@ -5600,7 +5687,7 @@ class TaskProvider extends ChangeNotifier {
         (old.isRepeating && anchored.repeat == RepeatType.none)
             ? anchored.copyWith(pausedUntil: null)
             : anchored;
-    _tasks[i] = declamped.copyWith(
+    var next = declamped.copyWith(
       id: old.id,
       // P2-20：默认强制保留旧完成态（避免 UI 层误改），但「备份/日历覆盖更新」
       // 这类显式导入场景需要允许写入来源方的完成态，否则外部日历标记完成的任务
@@ -5613,6 +5700,22 @@ class TaskProvider extends ChangeNotifier {
       pinyinInitials: pin,
       pinyinFull: pyf,
     );
+    // P3-1（v3.3.2 审计）：导入覆盖（allowStatusChange，CSV / iCal「覆盖更新」）
+    // 是「完成」写入口的漏网分支——旧实现只写 status / completedAt，不调
+    // [_clearSkipFor]、不作废跳过撤销凭据：今天已跳过的每日任务被 CSV「状态=已完成」
+    // 覆盖后 `isDoneOn(today)=true` 且 `skipDates` 仍含今天（同日双态并存），
+    // `repeatsOn(today)=false`。现在按完成落点日（completedAt，缺省 = 今天）
+    // 清同日跳过并作废对应凭据；来源只给「状态=已完成」而无完成时间时补齐
+    // completedAt（否则 status=done 但 `isDoneOn(today)=false`，列表显示已完成、
+    // 日历 / 统计按未完成算）。
+    if (allowStatusChange && next.status == TaskStatus.done) {
+      final doneAt = next.completedAt ?? DateTime.now();
+      if (next.completedAt == null) next = next.copyWith(completedAt: doneAt);
+      final doneDay = _dateOnly(doneAt);
+      next = _clearSkipFor(next, doneDay);
+      _dropSkipUndoFor(old.id, doneDay);
+    }
+    _tasks[i] = next;
     // 截止时间或重复设置发生变化时，先取消旧调度再统一重排，避免状态不一致。
     // P1-1：判定必须覆盖「一切会影响提醒触发时刻/是否触发」的字段——
     // - reminderOffsetMin：一次性提醒时刻 = due.subtract(offset)（notification_service L405）；

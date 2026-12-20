@@ -274,8 +274,20 @@ void main() {
       await tester.pumpAndSettle();
 
       final cell = find.byKey(cellKey(today));
-      expect(find.descendant(of: cell, matching: find.text('+1')),
-          findsOneWidget);
+      // U-1（v3.3.2 审计）：默认测试字体（Ahem，每字 1em 宽）下日期「20」占
+      // 24dp，剩余宽仅约 3.7dp，+1 与 + 都放不下——新口径统一退到「+」由
+      // FittedBox 等比微缩（不再回退完整文案压到更难辨认的高度）。真实字体
+      // 360dp 1.0× 下 +1 自然宽约 10.8dp 可完整显示。这里断言数量提示仍在
+      // 日期行（+ 或 +N 均可）。
+      expect(
+          find.descendant(
+              of: cell,
+              matching: find.byWidgetPredicate((w) =>
+                  w is Text &&
+                  (w.data == '+' ||
+                      RegExp(r'^\+\d+$').hasMatch(w.data ?? '')))),
+          findsOneWidget,
+          reason: 'U-3：+N 应留在日期行右侧（不得挤占元信息行）');
       expect(
           find.descendant(of: cell, matching: find.text('1h')), findsOneWidget,
           reason: 'U-3：旧实现「+1」占用唯一元信息行，3 条任务时反而看不到'

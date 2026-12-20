@@ -227,11 +227,25 @@ class TaskDetailScreen extends StatelessWidget {
     // skipDates，旧实现漏判该态：「本次跳过」仍可点，点击后 skipOccurrence 幂等
     // 早退却照弹「已跳过今天这一次」+ 撤销条——撤销反而把早先的跳过解掉；
     // 「仅此一次改期」也照常进入日期选择（为已跳过的实例新建副本）。
-    final skippedToday = task.skipDates.contains(Task.ymdKey(now));
+    //
+    // U-3（v3.3.2 审计）：非循环日的 skip 键是历史版本（v3.3.1 及更早）在
+    // 「非循环日已完成」任务上点「仅此一次改期」留下的无效数据：当天本就不是
+    // 该任务的循环日，跳过无意义；旧判据不看 isRepeatingToday → 详情页显示
+    // 「今天已跳过」并拦截改期，但推导暂停扫描只认循环日、同屏没有任何撤销入口
+    // （死路）。现在非循环日直接忽略该键，按钮回到「今天不是循环日」、不拦改期。
+    final skippedToday =
+        isRepeatingToday && task.skipDates.contains(Task.ymdKey(now));
     final canSkipToday = isRepeatingToday && !doneToday && !skippedToday;
     // P3-2（v3.0.1 审计）：暂停展示一次性取齐——推导态每次调用都全量扫
     // 3 年窗口，build 内只算一次、下方「恢复循环」按钮复用局部值。
     final pause = task.pauseDisplay;
+    // U-2（v3.3.2 审计）：「恢复」按钮文案与「仅此一次改期」拦截提示共用同源，
+    // 提示里指向的名称必须与屏幕上按钮一致（旧提示说「撤销跳过」，屏幕上只有
+    // 「已跳过至 M/d，点按恢复」）。
+    final pauseActionLabel = pause == null
+        ? null
+        : '${pause.derived ? '已跳过至' : '已暂停至'} '
+            '${pause.end.month}/${pause.end.day}';
     // T1-1：预估 vs 实际的偏差文案（与今日排程建议共用同一 pure 函数，口径不漂移）。
     // P2-3（v2.9.3 审计）：重复任务的 [Task.focusedMinutes] 是历史累计专注，
     // 与「单次预估」不可比（恒显「可能低估」），故重复任务不展示偏差提示。
@@ -592,9 +606,33 @@ class TaskDetailScreen extends StatelessWidget {
                               task.id, picked);
                           final eff = r.until;
                           if (eff == null) {
-                            if (!r.saved && context.mounted) {
+                            if (!context.mounted) return;
+                            if (!r.saved) {
                               showTaskPersistFailedHint(context,
                                   provider: provider);
+                            } else {
+                              // U-2（v3.3.2 审计）：窗口内无任何实际被跳过的循环日
+                              // （典型：今天已完成 + 终点选今天）时 provider 不写
+                              // pausedUntil 并返回 until=null；旧实现静默 return，
+                              // 用户点了日期毫无反馈。这里如实提示，不再弹
+                              // 「已暂停至 M/d」横幅。
+                              final n0 = DateTime.now();
+                              final today0 =
+                                  DateTime(n0.year, n0.month, n0.day);
+                              final picked0 =
+                                  DateTime(picked.year, picked.month, picked.day);
+                              final done0 =
+                                  provider.byId(task.id)?.isDoneOn(today0) ??
+                                      false;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(done0 &&
+                                          picked0.isAtSameMomentAs(today0)
+                                      ? '今天已完成，无需暂停'
+                                      : '所选范围内没有需要暂停的循环日'),
+                                  duration: const Duration(seconds: 3),
+                                ),
+                              );
                             }
                             return;
                           }
@@ -652,15 +690,9 @@ class TaskDetailScreen extends StatelessWidget {
                             );
                           },
                           icon: const Icon(Symbols.play_circle, size: 18),
-                          label: Text(
-                            pause == null
-                                ? '恢复循环'
-                                : pause.derived
-                                    ? '已跳过至 ${pause.end.month}/'
-                                        '${pause.end.day}，点按恢复'
-                                    : '已暂停至 ${pause.end.month}/'
-                                        '${pause.end.day}，点按恢复',
-                          ),
+                          label: Text(pauseActionLabel == null
+                              ? '恢复循环'
+                              : '$pauseActionLabel，点按恢复'),
                         ),
                       OutlinedButton.icon(
                         onPressed: () async {
@@ -741,10 +773,15 @@ class TaskDetailScreen extends StatelessWidget {
                           // 一个已跳过的实例新建一次性副本，且 10 秒撤销调
                           // `unskipOccurrence` 会把早先（非本次操作造成的）跳过一并解掉。
                           if (skippedToday) {
+                            // U-2（v3.3.2 审计）：提示指向同屏「恢复」按钮的
+                            // 实际文案（与上方按钮共用 pauseActionLabel），
+                            // 不再让用户去找不存在的「撤销跳过」。
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('今天已跳过，请先撤销跳过再改期'),
-                                duration: Duration(seconds: 3),
+                              SnackBar(
+                                content: Text(pauseActionLabel == null
+                                    ? '今天已跳过，请先恢复循环再改期'
+                                    : '今天已跳过，请先点按「$pauseActionLabel」恢复再改期'),
+                                duration: const Duration(seconds: 3),
                               ),
                             );
                             return;
@@ -873,7 +910,9 @@ class TaskDetailScreen extends StatelessWidget {
                                     if (!ok) persisted = false;
                                   }
                                   final unskipOk = await provider
-                                      .unskipOccurrence(task.id, day: origDay);
+                                      .unskipOccurrence(task.id,
+                                          day: origDay,
+                                          restoreDone: r.doneUndo);
                                   if (!unskipOk &&
                                       provider.byId(task.id) == null) {
                                     return false; // 源任务已消失：真失效

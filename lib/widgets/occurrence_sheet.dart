@@ -86,6 +86,25 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
   void initState() {
     super.initState();
     _task = widget.task;
+    // P3-2（v3.3.2 审计）：订阅 provider——旧实现 `_task` 只在 `_refresh()`
+    // （本弹层动作后）取一次、组件不监听 provider：弹层打开期间通知动作 / 其它
+    // 入口把某日标记完成后，本弹层仍按陈旧 `_task` 显示「待处理」并允许
+    // 「跳过一次 / 移到下一天」，`_skip` 首行也只看旧快照 → 走进已完成分支
+    // 清掉完成记录。现与任务详情页一致实时反映 provider 状态。
+    widget.provider.addListener(_onProviderChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.provider.removeListener(_onProviderChanged);
+    super.dispose();
+  }
+
+  void _onProviderChanged() {
+    if (!mounted) return;
+    final latest = widget.provider.byId(_task.id);
+    if (latest == null || identical(latest, _task)) return;
+    setState(() => _task = latest);
   }
 
   void _refresh() {
@@ -157,11 +176,15 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
   Future<void> _skip(DateTime d, {bool defer = false}) async {
     // P2-2：所有重复类型都走 provider.skipOccurrence（内部已统一重排提醒），
     // 不再用 updateTask 写 skipDates，避免 reminder 链路与列表标记脱节。
-    if (_isSkipped(d)) return;
+    // P3-2（v3.3.2 审计）：进入动作前再向 provider 取一次实时态（不完全依赖
+    // 构建帧快照 / 监听回调时机）——已跳过幂等早退；已完成日不进入改期 / 跳过，
+    // 避免用陈旧 `_task` 走进 rescheduleOnceOccurrence 的已完成分支。
+    final latest = widget.provider.byId(_task.id) ?? _task;
+    if (latest.skipDates.contains(Task.ymdKey(d))) return;
     // P3-4′（v3.2.9 审计）：**已完成**的日子不再允许跳过（含「移到下一天」）。
     // 跳过与完成互斥，`skipOccurrence` 必须清掉当天完成记录；菜单虽已按状态
     // 互斥屏蔽了这两个入口，这里再兜一道程序入口（`_deferSkipped` 等旁路）。
-    if (_isDone(d)) return;
+    if (latest.isDoneOn(d)) return;
     if (defer) {
       // 「移到下一天」= 把当前 occurrence 跳过 + 在新日期另落一次性副本。
       // F-2（v2.8.5 审计）：若 newDay 本身就是循环日，provider 只会 skip 本次、
@@ -241,9 +264,13 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
               }
               if (!ok) persisted = false; // 副本已不在：幂等或未持久化
             }
+            // P3-2（v3.3.2 审计）：传入改期返回的原日完成态快照——已完成日
+            // 改期成功后 10 秒撤销除删副本 / 取消跳过外，还要还原被 skipOccurrence
+            // 清掉的完成记录（成功路径已作废通用跳过撤销凭据）。
             final unskipOk = await widget.provider.unskipOccurrence(
               _task.id,
               day: d,
+              restoreDone: r.doneUndo,
             );
             if (!unskipOk && widget.provider.byId(_task.id) == null) {
               return false; // 源任务已消失：真失效
