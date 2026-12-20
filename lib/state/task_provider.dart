@@ -4790,7 +4790,21 @@ class TaskProvider extends ChangeNotifier {
     if (u != null && u.isBefore(untilD)) untilD = u;
     if (untilD.isBefore(today)) return (until: null, saved: true);
     final set = <String>{...src.skipDates};
+    // P3-2‴（v3.3.1 审计）：今天已完成时**不写今天**的跳过——语义上「今天
+    // 做完了，从明天起暂停」。旧实现从 today 起把窗口内循环日无条件写入
+    // skipDates，今天同时命中 doneDates 与 skipDates（双态并存）：预览里
+    // 今天行显示「已完成」，但 occurrence_sheet 的 `canToggleDone` 被
+    // `!skipped` 一票否决 → 菜单只剩「撤销跳过」、没有「标记未完成」，
+    // 用户无法在这一行取消完成。互斥原则（P2-1，v2.9.1）在暂停入口漏改。
+    final todayDone = src.isDoneOn(today);
+    if (todayDone) {
+      // 今天已完成：既不再写今天，也顺手清掉历史脏数据里同日残留的跳过键
+      // （完成优先），避免暂停入口再次制造 / 保留同日双态。
+      set.remove(_ymd(today));
+      _dropSkipUndoFor(taskId, today);
+    }
     for (var d = today; !d.isAfter(untilD); d = DateTime(d.year, d.month, d.day + 1)) {
+      if (todayDone && d.isAtSameMomentAs(today)) continue;
       // 用「忽略跳过」的纯日历判定：已被单独跳过的日子补写无害（集合去重）。
       if (src.occursOnIgnoringSkip(d)) set.add(_ymd(d));
     }
@@ -4886,7 +4900,7 @@ class TaskProvider extends ChangeNotifier {
     // 导致「结束重复」后今天仍出现该循环。
     final yesterday = addCalendarDays(DateTime.now(), -1);
     final now = DateTime.now();
-    _tasks[i] = _tasks[i].copyWith(
+    var ended = _tasks[i].copyWith(
       repeatUntil: _ymd(yesterday),
       dueDate: null,
       // P3-11（v3.0.0 审计）：结束重复时清暂停窗口字段——旧实现保留
@@ -4897,6 +4911,15 @@ class TaskProvider extends ChangeNotifier {
       completedAt: markDone ? now : null,
       doneDates: markDone ? _withDoneDate(_tasks[i], true, now) : null,
     );
+    if (markDone) {
+      // P3-2‴（v3.3.1 审计）：结束并标记完成同样是「完成」写入口，必须与
+      // 完成/跳过互斥同口径——旧实现只写 doneDates / status / completedAt，
+      // 不调 [_clearSkipFor]：今天已被「跳过一次」时同日双态并存（完成后
+      // 该日仍留在 skipDates）。清掉当天跳过的同时作废对应的跳过撤销凭据。
+      ended = _clearSkipFor(ended, now);
+      _dropSkipUndoFor(taskId, now);
+    }
+    _tasks[i] = ended;
     _cancelRemindersFor(_tasks[i].id);
     notifyListeners();
     return _persist();
@@ -4986,6 +5009,10 @@ class TaskProvider extends ChangeNotifier {
     final doneWasCleared = src.doneDates.contains(doneKey);
     await skipOccurrence(taskId, day: origDay0);
     if (coveredByLoop) {
+      // P3-1″（v3.3.1 审计）：改期成功即「跳过原日」成为终态，本次跳过留下的
+      // 完成态撤销凭据随之过期——旧实现未作废，之后任何 `unskipOccurrence`
+      // 都会把已不在原日生效的完成态复活（同一次完成被原日与副本各算一遍）。
+      _dropSkipUndoFor(taskId, origDay0);
       // P3-2（v3.0.8 审计）：coveredByLoop 必须如实带出（此前误回 none 常量、
       // 该位恒 false，UI 把「由原循环覆盖」误读成「已建副本」）。
       return (copy: null, coveredByLoop: true, copyFailed: false, noop: false, missing: false, attachmentsDropped: false, rollbackFailed: false, unskipSaved: true);
@@ -5132,6 +5159,12 @@ class TaskProvider extends ChangeNotifier {
         attachmentsDropped = true;
       }
     }
+    // P3-1″（v3.3.1 审计）：副本已成功落盘（或无需副本的 coveredByLoop 已返回）
+    // → 本次改期成立，`skipOccurrence` 留下的完成态撤销凭据随之作废。旧实现
+    // 成功路径从不清凭据：`markOccurrenceDone(今天) → 改期 → unskipOccurrence(今天)`
+    // 会把今天的旧完成态复活，而副本已存在（完成被算两遍）。
+    // 失败回滚分支（上方）仍保留凭据，由 unskipOccurrence / _restoreOccurrenceCompletion 使用。
+    _dropSkipUndoFor(taskId, origDay0);
     return (copy: created, coveredByLoop: false, copyFailed: false, noop: false, missing: false, attachmentsDropped: attachmentsDropped, rollbackFailed: false, unskipSaved: true);
   }
 
@@ -5890,9 +5923,6 @@ class TaskProvider extends ChangeNotifier {
     for (final i in sortedIdx.reversed) {
       final r = _tasks.removeAt(i);
       _cancelRemindersFor(r.id);
-      // P3-1″（v3.3.0 审计）：任务移出活动列表 → 其跳过撤销凭据一并作废
-      // （删除 / 回收站 / 整库恢复后同 id 不应再命中旧凭据）。
-      _dropSkipUndoForTask(r.id);
       _trash.insert(0, r.copyWith(deletedAt: DateTime.now()));
     }
     final batch = sortedIdx.map((i) => toRemove[i]!).toList(); // 升序
@@ -5939,6 +5969,13 @@ class TaskProvider extends ChangeNotifier {
       return (0, const <Task>[]);
     }
     _syncTrashExpireNotice(); // P1-12：新入回收站后重排过期预告
+    // P3-1″（v3.3.1 审计）：作废凭据改到**落盘成功之后**。旧实现位于删除循环内
+    // （`_persist()` 之前）：写库失败回滚时任务已插回活动列表，凭据却已丢失，
+    // 之后「撤销跳过」无法还原当天完成态。落盘成功前的 await 期间任务不在
+    // `_tasks` 中（unskipOccurrence 返回 false），凭据不会被误用。
+    for (final r in batch) {
+      _dropSkipUndoForTask(r.id);
+    }
     return (batchId, batch);
   }
 

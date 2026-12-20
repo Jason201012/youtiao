@@ -218,8 +218,17 @@ class TaskDetailScreen extends StatelessWidget {
     final now = DateTime.now();
     final isRepeatingToday =
         task.isRepeating && task.occursOnIgnoringSkip(now);
-    final doneToday = isRepeatingToday && task.isDoneOn(now);
-    final canSkipToday = isRepeatingToday && !doneToday;
+    // P3-4‴（v3.3.1 审计）：`doneToday` 去掉 `isRepeatingToday` 前置——重复任务
+    // 在非循环日也能经顶部勾选框标成完成（toggleDone），旧判据让「仅此一次改期」
+    // 漏拦：选中目标日后 skipOccurrence 经 `_clearDoneFor` 清掉今天的完成记录，
+    // 并往 skipDates 写入一个非循环日的无意义日期（日后规则覆盖该日会被静默跳过）。
+    final doneToday = task.isDoneOn(now);
+    // P3-3‴（v3.3.1 审计）：今天是否已被跳过。`occursOnIgnoringSkip` 故意忽略
+    // skipDates，旧实现漏判该态：「本次跳过」仍可点，点击后 skipOccurrence 幂等
+    // 早退却照弹「已跳过今天这一次」+ 撤销条——撤销反而把早先的跳过解掉；
+    // 「仅此一次改期」也照常进入日期选择（为已跳过的实例新建副本）。
+    final skippedToday = task.skipDates.contains(Task.ymdKey(now));
+    final canSkipToday = isRepeatingToday && !doneToday && !skippedToday;
     // P3-2（v3.0.1 审计）：暂停展示一次性取齐——推导态每次调用都全量扫
     // 3 年窗口，build 内只算一次、下方「恢复循环」按钮复用局部值。
     final pause = task.pauseDisplay;
@@ -542,9 +551,15 @@ class TaskDetailScreen extends StatelessWidget {
                         icon: const Icon(Symbols.skip_next, size: 18),
                         // P3-2″（v3.3.0 审计）：已完成时明确说明不可点的原因
                         // （与「今天不是循环日」同款——按钮本身给出理由）。
+                        // P3-3‴（v3.3.1 审计）：今天已跳过时同样禁用并改文案
+                        // 「今天已跳过」（同屏已有「已跳过至 M/d，点按恢复」入口）。
                         label: Text(canSkipToday
                             ? '本次跳过'
-                            : (doneToday ? '今天已完成' : '今天不是循环日')),
+                            : doneToday
+                                ? '今天已完成'
+                                : skippedToday
+                                    ? '今天已跳过'
+                                    : '今天不是循环日'),
                       ),
                       // T2-5（v2.9.2 功能增强）：暂停重复直到所选日期——把
                       // [今天, 所选日] 内的全部循环日一次性写入 skipDates，
@@ -717,6 +732,18 @@ class TaskDetailScreen extends StatelessWidget {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
                                 content: Text('今天已完成，请先取消完成再改期'),
+                                duration: Duration(seconds: 3),
+                              ),
+                            );
+                            return;
+                          }
+                          // P3-3‴（v3.3.1 审计）：今天已跳过时同样拦截——否则会为
+                          // 一个已跳过的实例新建一次性副本，且 10 秒撤销调
+                          // `unskipOccurrence` 会把早先（非本次操作造成的）跳过一并解掉。
+                          if (skippedToday) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('今天已跳过，请先撤销跳过再改期'),
                                 duration: Duration(seconds: 3),
                               ),
                             );

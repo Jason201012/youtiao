@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -553,18 +554,44 @@ class _CalendarScreenState extends State<CalendarScreen> {
             //   · 日期数字按自然宽渲染；仅当极端窄格 / 大字号下自然宽仍超出
             //     预算时，由 FittedBox(scaleDown) 兜底降字号（不裁半个字），
             //   · 农历拿到剩余宽度，放不下就省略——它是三者里信息优先级最低的。
+            //
+            // P3-1‴（v3.3.1 审计）：预算顺序改为「日期自然宽优先，+N 吃剩余」。
+            // 上面的顺序只在 +N 为一位数时成立：当天 ≥12 条任务（隐藏 ≥10，
+            // `+N` 变两位数）时 +N 自然宽涨到 1.0× 16.0dp / 1.2× 19.1dp，
+            // 360dp 2.0× 下日期只剩 7.6dp、320dp 2.0× 只剩 1.9dp（与修复前同级）。
+            // 现：
+            //   · 日期先拿自然宽（仅当格内宽连「日期 + 两处 2dp 间距」都放不下
+            //     时才收缩，由 FittedBox 兜底）；
+            //   · +N 只在剩余宽里渲染：放得下保持原样，放不下缩略成「+」并由
+            //     FittedBox(scaleDown) 兜底——它是次要信息，不得反过来挤压日期。
             final dateStyle = TextStyle(
                 fontSize: 12,
                 fontWeight: isToday ? FontWeight.bold : FontWeight.w500,
                 color: textColor);
             final plusStyle = TextStyle(fontSize: 9, color: ext.meta);
+            final dateText = '$dayNum';
             final plusText = hidden > 0 ? '+$hidden' : '';
-            final plusReserve = hidden > 0
-                ? 2 + _singleLineTextWidth(lctx, plusText, plusStyle) + 1
+            // 行内恒定间距：日期与农历之间 2dp + 「+N」左 padding 2dp。
+            const double rowGaps = 4;
+            final dateNatural = _singleLineTextWidth(lctx, dateText, dateStyle);
+            final dateMaxWidth =
+                math.min(dateNatural, math.max(0.0, box.maxWidth - rowGaps));
+            final plusMaxWidth = hidden > 0
+                ? math.max(0.0, box.maxWidth - rowGaps - dateMaxWidth)
                 : 0.0;
-            final dateMaxWidth = (box.maxWidth - 2 - plusReserve)
-                .clamp(0.0, double.infinity)
-                .toDouble();
+            final plusNatural = hidden > 0
+                ? _singleLineTextWidth(lctx, plusText, plusStyle)
+                : 0.0;
+            final plusCharWidth = hidden > 0
+                ? _singleLineTextWidth(lctx, '+', plusStyle)
+                : 0.0;
+            // 放不下两位数的 +N 时缩略为「+」（含义「还有更多」）；若连「+」
+            // 都放不下仍用完整文案，由外层 FittedBox 缩到剩余宽内（不挤压日期）。
+            final plusDisplay = hidden == 0
+                ? ''
+                : plusNatural <= plusMaxWidth
+                    ? plusText
+                    : (plusCharWidth <= plusMaxWidth ? '+' : plusText);
             return FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.topLeft,
@@ -587,7 +614,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           child: FittedBox(
                             fit: BoxFit.scaleDown,
                             alignment: Alignment.centerLeft,
-                            child: Text('$dayNum',
+                            child: Text(dateText,
                                 maxLines: 1,
                                 softWrap: false,
                                 style: dateStyle),
@@ -616,13 +643,23 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         // U-3（v3.2.9 审计）：「+N」移到日期行右侧——日期行恒为
                         // 一行（农历省略），元信息行整行留给「计划 / 专注」。旧实现
                         // 它与计划行抢位且优先，3 条任务时「计划 1.5h」被永久藏起来。
+                        // P3-1‴（v3.3.1 审计）：只占日期自然宽之外的剩余宽度，
+                        // 放不下时缩略 / 等比缩小，绝不再反过来把日期压成半个字。
                         if (hidden > 0)
                           Padding(
                             padding: const EdgeInsets.only(left: 2),
-                            child: Text(plusText,
-                                maxLines: 1,
-                                softWrap: false,
-                                style: plusStyle),
+                            child: ConstrainedBox(
+                              constraints:
+                                  BoxConstraints(maxWidth: plusMaxWidth),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerRight,
+                                child: Text(plusDisplay,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: plusStyle),
+                              ),
+                            ),
                           ),
                       ],
                     ),
@@ -632,7 +669,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       // 可用宽）传给任务条——它用格宽而不是字号决定「能否放下
                       // 时刻标签」，见 [_taskChip] 的 showTime 判据。
                       _taskChip(t, onBg, isDark, ext,
-                          dense: true, day: date, denseWidth: box.maxWidth),
+                          dense: true,
+                          day: date,
+                          denseWidth: box.maxWidth,
+                          denseTextScaler: MediaQuery.textScalerOf(lctx)),
                     if (showFocus)
                       Padding(
                         padding: const EdgeInsets.only(top: 1, left: 2),
@@ -694,30 +734,44 @@ class _CalendarScreenState extends State<CalendarScreen> {
   /// [denseWidth]：月格（[dense]）的**真实可用格宽**（已扣格子内外边距）。
   /// 只用于判定「放得下时刻标签」，不参与其它布局。
   Widget _taskChip(Task task, Color onBg, bool isDark, dynamic ext,
-      {bool dense = false, DateTime? day, double? denseWidth}) {
+      {bool dense = false,
+      DateTime? day,
+      double? denseWidth,
+      TextScaler? denseTextScaler}) {
     final pColor = _priorityColor(task.priority, isDark);
     final done = calendarChipDoneOn(task, day);
     // T2-1 / T2-2（v2.9.2 功能增强）：条上时间标签三态见 [calendarChipTimeLabel]。
     // P3-2（v3.2.5 审计）：计算抽为顶层纯函数，便于直接单测「仅开始时间」分支。
     // U-3（v3.2.7 审计）：跨天 + 重复任务在循环日改显示「当天这次循环」的时刻。
     final String time = calendarChipTimeLabel(task, day: day);
-    // U-1（v3.2.9 审计）：月格时刻标签**按格宽**决定是否渲染，而不是无条件关闭。
+    // U-1（v3.2.9 审计）/ U-1″（v3.3.0 审计）/ U-1‴（v3.3.1 审计）：
+    // 月格时刻标签按**实际要渲染的标签宽度**动态判定，而不再用固定阈值 88。
     //
-    // P2-1（v3.2.8 审计）曾把月格时刻整段砍掉，理由是「360dp 屏上 10:00 就要
-    // 24dp，标题被挤成 0 宽」。代价是月视图再也分不出「10:00 截止」与「全天」，
-    // 跨天任务也失去区间标识（只能切周视图 / 点开弹层）。这里恢复「放得下才显示」：
-    // 格内**内宽**（已扣格子 margin 4 + padding 6）≥ [kMonthCellTimeMinInnerWidth]
-    // 时渲染时刻，否则只留标题——手机竖屏仍是标题优先（内宽约 31.7dp），
-    // 平板竖屏（800dp 逻辑宽，内宽约 94.6dp）与横屏月格变宽后时刻自然出现，
-    // 「标题宽度 > 0」的结构性要求不受影响（时刻永远排在标题之后且标题是 Expanded）。
-    //
-    // U-1″（v3.3.0 审计）：旧常量名 `kMonthCellTimeMinWidth = 96` 声称「格宽
-    // ≥ 96dp」，实际比较对象是内宽 → 800dp 平板竖屏格宽 104.6dp（已达 96）
-    // 内宽却只有 94.6dp，差 1.4dp 永远不显示时刻；810dp 才命中。现按实际
-    // 比较对象更名并把阈值降到 88（内宽），800dp 平板竖屏稳定命中。
-    final roomForTime = !dense ||
-        (denseWidth != null && denseWidth >= kMonthCellTimeMinInnerWidth);
-    final showTime = time.isNotEmpty && roomForTime;
+    // 旧实现（88）是按短标签「09:00」约 23.8dp 估算的「还能留约 50dp 标题宽」，
+    // 但带预估且未完成的任务条渲染的是区间「09:00-10:00」（9px 下约 50.8dp）：
+    // 800dp 平板竖屏内宽 94.6dp 刚好越过 88 → 标题被挤到约 29.8dp（约 3 个
+    // 汉字），而 750dp 内宽更小时不显示时刻、标题反而有约 77dp——越过阈值标题
+    // 骤降。现在按「内宽 − 标签实际宽 − 条内固定开销 14dp（左右 padding 8 +
+    // 边框 2 + 标签前间距 4）≥ 50dp（≥5 个 10px 汉字）」判定：短标签等价于
+    // 阈值 88（U-1″ 的平板竖屏命中不回退），长区间标签需内宽 ≥ 约 115dp 才显示。
+    final bool showTime;
+    if (time.isEmpty) {
+      showTime = false;
+    } else if (!dense) {
+      showTime = true;
+    } else if (denseWidth == null) {
+      showTime = false;
+    } else {
+      final timeWidth = _singleLineTextWidth(
+          context, time, const TextStyle(fontSize: 9),
+          textScaler: denseTextScaler);
+      final need = math.max(
+          kMonthCellTimeMinInnerWidth,
+          timeWidth +
+              kMonthCellChipTimeOverhead +
+              kMonthCellTimeTitleMinWidth);
+      showTime = denseWidth >= need;
+    }
     // U-1：跨天区间任务在月格里靠**虚线下划线**标识（零宽度成本，不挤标题），
     // 已完成仍优先用删除线（完成态是更强语义）。
     final spanMark = dense && _isSpanTask(task) && !done;
@@ -1693,10 +1747,24 @@ const double kMonthCellMaxScale = 1.2;
 /// [_taskChip]）。内宽达到本阈值（平板 / 横屏 / 大屏分栏）后时刻排到标题右侧
 /// 仍能留下足够标题宽，此时才渲染，恢复「10:00 截止」与「全天」的区分。
 ///
-/// 阈值取 88：800dp 逻辑宽的平板竖屏月格内宽约 94.6dp（旧值 96 比的是内宽却
-/// 按格宽命名，差 1.4dp 永远不命中）；88 时仍能留出约 50dp 标题宽（≥5 个 10px
-/// 汉字），且较窄分栏（内宽 < 88）继续标题优先。
+/// 阈值取 88（短标签基线）：800dp 逻辑宽的平板竖屏月格内宽约 94.6dp（旧值
+/// 96 比的是内宽却按格宽命名，差 1.4dp 永远不命中），短标签「09:00」约
+/// 23.8dp 时仍能留出约 50dp 标题宽（≥5 个 10px 汉字）。
+///
+/// U-1‴（v3.3.1 审计）：实际判据按**标签实测宽**动态取
+/// `max(88, 标签宽 + [kMonthCellChipTimeOverhead] + [kMonthCellTimeTitleMinWidth])`
+/// ——旧注释只按短标签估算，带预估任务的区间标签「09:00-10:00」（约 50.8dp）
+/// 在 800dp 内宽 94.6dp 下把标题挤到 29.8dp，与「≥5 个汉字」相差近一倍。
+/// 本常量作为短标签基线下限保留。
 const double kMonthCellTimeMinInnerWidth = 88;
+
+/// U-1‴（v3.3.1 审计）：月格任务条内除标题与时刻标签之外的固定横向开销：
+/// 左右 padding 8 + 边框 2 + 时刻标签前间距 4。
+const double kMonthCellChipTimeOverhead = 14;
+
+/// U-1‴（v3.3.1 审计）：时刻标签出现时，标题至少应保留的宽度
+/// （约 5 个 10px 汉字）。
+const double kMonthCellTimeTitleMinWidth = 50;
 
 /// P2-1″（v3.3.0 审计）：按格内**实际渲染样式与缩放**测量单行文字宽度。
 ///
@@ -1704,15 +1772,19 @@ const double kMonthCellTimeMinInnerWidth = 88;
 /// 样式必须与真正渲染的 `Text` 同源（DefaultTextStyle 合并 + MediaQuery
 /// textScaler，格内已被 [kMonthCellMaxScale] 封顶），否则预算偏差会让日期或
 /// 「+N」被意外缩放。
+/// U-1‴（v3.3.1 审计）：[textScaler] 不传时取当前 MediaQuery 的原始缩放；
+/// 月格场景由调用方传入格内**已封顶**的 scaler（见 [kMonthCellMaxScale]），
+/// 否则 2.0× 字号会把标签量宽算大一倍。
 double _singleLineTextWidth(
-    BuildContext context, String text, TextStyle style) {
+    BuildContext context, String text, TextStyle style,
+    {TextScaler? textScaler}) {
   final tp = TextPainter(
     text: TextSpan(
         text: text, style: DefaultTextStyle.of(context).style.merge(style)),
     maxLines: 1,
     // intl 也导出同名的 TextDirection，这里显式取 dart:ui 的。
     textDirection: ui.TextDirection.ltr,
-    textScaler: MediaQuery.textScalerOf(context),
+    textScaler: textScaler ?? MediaQuery.textScalerOf(context),
   )..layout();
   final w = tp.width;
   tp.dispose();

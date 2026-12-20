@@ -386,11 +386,17 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
                       // 例外：该日若**已经**被标记完成（旧版本遗留的预打卡数据），
                       // 仍允许「标记未完成」把脏数据清掉，否则用户无从撤销。
                       final isFuture = d.isAfter(_today);
-                      // P3-3（v2.9.0 审计）：已跳过的日子不再提供「标记完成」——两者是
-                      // 互斥状态，此前同日可先后进入 `skipDates` 与 `doneDates`（双态并存），
-                      // 撤销跳过后今天仍被 `isDoneOn` 判为已完成、提醒不回弹，用户会困惑
-                      // 「撤销了怎么还是不响」。菜单按状态互斥：已跳过 → 仅「撤销跳过」。
-                      final canToggleDone = (!isFuture || done) && !skipped;
+      // P3-3（v2.9.0 审计）：已跳过的日子不再提供「标记完成」——两者是
+      // 互斥状态，此前同日可先后进入 `skipDates` 与 `doneDates`（双态并存），
+      // 撤销跳过后今天仍被 `isDoneOn` 判为已完成、提醒不回弹，用户会困惑
+      // 「撤销了怎么还是不响」。菜单按状态互斥：已跳过 → 仅「撤销跳过」。
+      //
+      // P3-2‴（v3.3.1 审计）：已完成的行始终可「标记未完成」。旧条件 `!skipped`
+      // 一票否决：一旦历史脏数据 / 旧版本暂停入口使同一天既有完成又有跳过，
+      // 这一行的菜单就只剩「撤销跳过」（且撤销只删 skipDates、完成仍留着），
+      // 用户在这一行根本无法取消完成。形如 `(done || !skipped)`：正常互斥
+      // 数据下与旧语义逐位等价，双态数据下优先给出「标记未完成」出口。
+      final canToggleDone = (!isFuture || done) && (done || !skipped);
                       final isToday = Task.isSameDay(d, _today);
                       // P3-6：提示这一天的跳过来自「移到下一天」。
                       final deferred = _deferSkipped.contains(Task.ymdKey(d));

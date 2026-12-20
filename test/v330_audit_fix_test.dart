@@ -168,8 +168,12 @@ void main() {
     testWidgets('真实字体 360dp 默认字号：带 +1 的格子日期宽度与无 +N 格一致',
         (tester) async {
       final family = await loadRealFont();
-      expect(family, isNotNull,
-          reason: '需要在含系统 Arial / DejaVu 字体的环境运行（审计探针同源）');
+      // U-2‴（v3.3.1 审计）：缺字体时跳过而不是失败——原断言在无 Arial /
+      // DejaVu 的精简 CI 容器里直接红（环境依赖），不是产品缺陷。
+      if (family == null) {
+        markTestSkipped('当前环境无可用真实字体（Arial / DejaVu），跳过真实度量用例');
+        return;
+      }
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -213,7 +217,11 @@ void main() {
     testWidgets('真实字体 360dp + textScale 2.0：日期不再被压成半个字且无溢出',
         (tester) async {
       final family = await loadRealFont();
-      expect(family, isNotNull, reason: '同上一用例：需要真实字体度量');
+      // U-2‴（v3.3.1 审计）：同上一用例，缺字体时 skip 而非 fail。
+      if (family == null) {
+        markTestSkipped('当前环境无可用真实字体（Arial / DejaVu），跳过真实度量用例');
+        return;
+      }
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -241,6 +249,14 @@ void main() {
   group('U-1″ 月格时刻阈值（内宽 ≥ 88dp）', () {
     testWidgets('800dp 平板竖屏：月格出现时刻标签（旧阈值 96 内宽差 1.4dp 不命中）',
         (tester) async {
+      // U-1‴（v3.3.1 审计）：阈值改为按**实际标签宽度**动态判定后，本用例
+      // 必须用真实字体度量「09:00」≈23.8dp（Ahem 下 5 个字符 = 45dp，
+      // 会把短标签也误判为放不下）。缺字体时 skip 而非 fail。
+      final family = await loadRealFont();
+      if (family == null) {
+        markTestSkipped('当前环境无可用真实字体（Arial / DejaVu），跳过真实度量用例');
+        return;
+      }
       tester.view.physicalSize = const Size(800, 1200);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -250,7 +266,7 @@ void main() {
             mk('a', title: '会议', due: at(today, 9)),
           ])))!;
 
-      await tester.pumpWidget(calendarApp(p));
+      await tester.pumpWidget(calendarApp(p, fontFamily: family));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
@@ -260,6 +276,12 @@ void main() {
           findsOneWidget,
           reason: 'U-1″：800dp 逻辑宽月格内宽约 94.6dp ≥ 88 应渲染时刻；'
               '旧常量 kMonthCellTimeMinWidth=96 比的是内宽却按格宽命名→差 1.4dp 永不命中');
+
+      // U-1‴：短标签下标题仍须保底 ≥50dp（约 5 个 10px 汉字）。
+      final titleSize = tester.getSize(find.descendant(
+          of: find.byKey(cellKey(today)), matching: find.text('会议')));
+      expect(titleSize.width, greaterThanOrEqualTo(50.0),
+          reason: 'U-1‴：阈值动态化的设计保底＝标题至少 50dp');
     });
 
     testWidgets('360dp 手机竖屏：内宽远小于阈值，保持标题优先不显示时刻', (tester) async {
@@ -489,6 +511,110 @@ void main() {
       expect(hostKey.currentState!.debugBannerHeight!, lessThan(80));
 
       // 放掉短消息定时器。
+      await tester.pump(const Duration(seconds: 4));
+    });
+  });
+
+  // ── U-2‴ 消息队列边界（长→长切换 / 动作点击后立刻下一条） ────────
+  group('U-2‴ 消息队列边界', () {
+    Future<GlobalKey<SheetMessageHostState>> pumpHost(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360, 420);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final hostKey = GlobalKey<SheetMessageHostState>();
+      await tester.pumpWidget(MediaQuery(
+        data: MediaQueryData.fromView(
+                TestWidgetsFlutterBinding.instance.platformDispatcher.views.first)
+            .copyWith(textScaler: const TextScaler.linear(2.0)),
+        child: MaterialApp(
+          theme: lightTheme,
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              height: 420,
+              child: SheetMessageHost(
+                key: hostKey,
+                child: const Column(
+                  children: [
+                    Spacer(),
+                    Text('最后一行'),
+                    SizedBox(height: 8),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ));
+      return hostKey;
+    }
+
+    testWidgets('长文案 A 超时 → 排队的长文案 B 展示，预留高度按 B 重新实测',
+        (tester) async {
+      final hostKey = await pumpHost(tester);
+      const a = '已把「一个足够长的任务标题用来把横幅折成很多行以复现遮挡」移到待办'
+          '（10 秒内可撤销）';
+      const b = '已把「另一条同样很长但仍然比上一条短一些的标题」移到待办';
+
+      hostKey.currentState!.show(a, duration: const Duration(seconds: 10));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      final hA = hostKey.currentState!.debugBannerHeight!;
+      expect(hA, greaterThan(56));
+
+      hostKey.currentState!.show(b, duration: const Duration(seconds: 10));
+      await tester.pump();
+      expect(find.text(a), findsOneWidget,
+          reason: 'U-2‴：展示中的 A 未结束，B 应排队而非覆盖');
+
+      await tester.pump(const Duration(seconds: 10));
+      await tester.pump();
+      expect(find.text(b), findsOneWidget, reason: 'U-2‴：A 超时后应推进到排队的 B');
+      expect(find.text(a), findsNothing);
+      final hB = hostKey.currentState!.debugBannerHeight;
+      expect(hB, isNotNull);
+      expect(hB!, lessThan(hA),
+          reason: 'U-2‴：长→长切换时旧实现（未在 _advance 复位）会沿用 A 的实测高度');
+
+      // 放掉 B 的定时器。
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('点按动作后立刻显示下一条（不等原消息剩余时长）', (tester) async {
+      final hostKey = await pumpHost(tester);
+      const a = '已把「一个足够长的任务标题用来把横幅折成很多行以复现遮挡」移到待办'
+          '（10 秒内可撤销）';
+      const b = '下一条提示';
+      var acted = 0;
+
+      hostKey.currentState!.show(a,
+          duration: const Duration(seconds: 10),
+          actionLabel: '撤销',
+          onAction: () => acted++);
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      final hA = hostKey.currentState!.debugBannerHeight!;
+      expect(hA, greaterThan(56));
+
+      hostKey.currentState!.show(b, duration: const Duration(seconds: 3));
+      await tester.pump();
+      expect(find.text(b), findsNothing);
+
+      await tester.tap(find.text('撤销'));
+      await tester.pump();
+      await tester.pump();
+      expect(acted, 1);
+      expect(find.text(a), findsNothing);
+      expect(find.text(b), findsOneWidget,
+          reason: 'U-2‴：动作点击经 _advance 先收起再执行，应立刻推进队列到 B');
+      final hB = hostKey.currentState!.debugBannerHeight;
+      expect(hB, isNotNull);
+      expect(hB!, lessThan(hA),
+          reason: 'U-2‴：动作切换时 _advance 必须复位 _bannerHeight，否则首帧沿用 A 的高度');
+
+      // 放掉 B 的定时器。
       await tester.pump(const Duration(seconds: 4));
     });
   });
