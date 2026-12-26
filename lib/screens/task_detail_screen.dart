@@ -600,8 +600,8 @@ class TaskDetailScreen extends StatelessWidget {
                           // 所选日晚于重复结束日时 Provider 会夹到 repeatUntil，
                           // 旧文案按用户选择的日期报，夸大暂停范围。
                           // P2-2（v3.0.7 审计）：pauseRepeatsUntil 返回
-                          // `(until, saved)`——saved=false 时先弹写入失败提示
-                          // （内存暂停已生效、全量写自愈），横幅与撤销照常给。
+                          // `(until, saved, alreadySkipped)`——saved=false 时先弹
+                          // 写入失败提示（内存暂停已生效、全量写自愈），横幅与撤销照常给。
                           final r = await provider.pauseRepeatsUntil(
                               task.id, picked);
                           final eff = r.until;
@@ -624,12 +624,18 @@ class TaskDetailScreen extends StatelessWidget {
                               final done0 =
                                   provider.byId(task.id)?.isDoneOn(today0) ??
                                       false;
+                              // U-2（v3.3.3 审计）：窗口内的循环日本来就已被手动跳过、
+                              // 本次零新增跳过时，provider 返回 `alreadySkipped: true`
+                              // 且不写显式 pausedUntil——提示「已处于跳过状态」，与
+                              // 「窗口内没有循环日」区分，不再把已有跳过包装成新暂停。
                               ScaffoldMessenger.of(context).showSnackBar(
                                 SnackBar(
-                                  content: Text(done0 &&
-                                          picked0.isAtSameMomentAs(today0)
-                                      ? '今天已完成，无需暂停'
-                                      : '所选范围内没有需要暂停的循环日'),
+                                  content: Text(r.alreadySkipped
+                                      ? '所选范围已处于跳过状态'
+                                      : (done0 &&
+                                              picked0.isAtSameMomentAs(today0)
+                                          ? '今天已完成，无需暂停'
+                                          : '所选范围内没有需要暂停的循环日')),
                                   duration: const Duration(seconds: 3),
                                 ),
                               );

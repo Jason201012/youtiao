@@ -569,10 +569,18 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 fontWeight: isToday ? FontWeight.bold : FontWeight.w500,
                 color: textColor);
             final plusStyle = TextStyle(fontSize: 9, color: ext.meta);
+            // U-1（v3.3.3 审计）：紧凑档「9+」样式（fontSize 8），供 320dp 1.0×
+            // 这类 9px 略超剩余宽的窄格使用（实测 9.62×11.0dp，完整不压缩）。
+            final compactPlusStyle = TextStyle(fontSize: 8, color: ext.meta);
             final dateText = '$dayNum';
             final plusText = hidden > 0 ? '+$hidden' : '';
-            // 行内恒定间距：日期与农历之间 2dp + 「+N」左 padding 2dp。
-            const double rowGaps = 4;
+            // 行内恒定间距：日期与右侧内容之间恒有 `SizedBox(width: 2)` 提供 2dp。
+            // U-1（v3.3.3 审计）：旧预算 rowGaps=4 在 `SizedBox(2)` 之外又给「+N」
+            // 叠了 2dp 左 padding——农历是 Expanded（被挤压时宽度归 0），这 2dp
+            // 纯属重复预留；去掉重复的左 padding 后「+N」多出 2dp 预算，使
+            // 360dp 2.0×（格内封顶 1.2×）能放下原尺寸「9+」、411dp 2.0× 直接放下
+            // 完整「+10」，同时 2dp 视觉间距保持不变。
+            const double rowGaps = 2;
             final dateNatural = _singleLineTextWidth(lctx, dateText, dateStyle);
             final dateMaxWidth =
                 math.min(dateNatural, math.max(0.0, box.maxWidth - rowGaps));
@@ -586,23 +594,33 @@ class _CalendarScreenState extends State<CalendarScreen> {
             // 毫无数量语义的裸 +；连 + 都放不下（极端窄格 + 大字号）仍渲染 +，
             // 由外层 FittedBox 轻微等比缩小（不挤压日期数字）。
             //
-            // U-1（v3.3.2 审计）：旧实现在 +10 放不下时直接退回裸「+」（360dp
-            // 1.0× / 2.0× 与 411dp 2.0× 全丢数量语义），第三分支却退回完整「+10」
-            // 交给 FittedBox 缩放——320dp 2.0× 被压到 5.5×4.3dp 几乎不可辨。
-            // 现在：
-            //   · 完整 +N 放得下 → 原样；
-            //   · 两位数以上（hidden ≥ 10）且「9+」放得下 → 显示「9+」（约
-            //     10.8–12.8dp，360dp 1.0× 内宽可容纳）；
-            //   · 其余 → 「+」，放不下则等比轻缩。
-            final plusDisplay = hidden == 0
-                ? ''
-                : plusNatural <= plusMaxWidth
-                    ? plusText
-                    : (hidden >= 10 &&
-                            _singleLineTextWidth(lctx, '9+', plusStyle) <=
-                                plusMaxWidth)
-                        ? '9+'
-                        : '+';
+            // U-1（v3.3.3 审计）：旧实现只有「9px 完整 +N → 9px 9+ → 裸 +」三级，
+            // 320dp 1.0× 剩余约 8.15dp 放不下 9px「9+」（10.76dp）而退化裸「+」。
+            // 现四档（真实 Arial 实测）：
+            //   · 完整 +N 放得下 → 原样（411dp 1.0× / 411dp 2.0× 均为 +10）；
+            //   · 「9+」（9px）放得下 → 「9+」（360dp 1.0× / 360dp 2.0×）；
+            //   · 「9+」（8px 紧凑档）放得下 → 8px「9+」（320dp 1.0×）；
+            //   · 仍放不下（仅 320dp 2.0× 等极窄大字号，剩余 ~7.5dp 放不下任何
+            //     双字符文案的自然宽）→ 「+」，此时剩余宽已足够容纳 9px「+」
+            //     自然宽 6.56dp，不再被 FittedBox 压扁（实测 6.56×15.0dp 满高）。
+            var plusDisplay = '';
+            var plusEffectiveStyle = plusStyle;
+            if (hidden > 0) {
+              if (plusNatural <= plusMaxWidth) {
+                plusDisplay = plusText;
+              } else if (hidden >= 10 &&
+                  _singleLineTextWidth(lctx, '9+', plusStyle) <=
+                      plusMaxWidth) {
+                plusDisplay = '9+';
+              } else if (hidden >= 10 &&
+                  _singleLineTextWidth(lctx, '9+', compactPlusStyle) <=
+                      plusMaxWidth) {
+                plusDisplay = '9+';
+                plusEffectiveStyle = compactPlusStyle;
+              } else {
+                plusDisplay = '+';
+              }
+            }
             return FittedBox(
               fit: BoxFit.scaleDown,
               alignment: Alignment.topLeft,
@@ -656,22 +674,21 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         // 它与计划行抢位且优先，3 条任务时「计划 1.5h」被永久藏起来。
                         // P3-1‴（v3.3.1 审计）：只占日期自然宽之外的剩余宽度，
                         // 放不下时缩略 / 等比缩小，绝不再反过来把日期压成半个字。
+                        // 左侧不再叠 Padding(2)：上方恒有 SizedBox(width: 2)
+                        // 提供 2dp 间距，重复预留只会让「+N」平白少 2dp 预算。
                         if (hidden > 0)
-                          Padding(
-                            padding: const EdgeInsets.only(left: 2),
-                            child: ConstrainedBox(
-                              key: ValueKey(
-                                  'cal-month-plus-${date.year}-${date.month}-${date.day}'),
-                              constraints:
-                                  BoxConstraints(maxWidth: plusMaxWidth),
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                alignment: Alignment.centerRight,
-                                child: Text(plusDisplay,
-                                    maxLines: 1,
-                                    softWrap: false,
-                                    style: plusStyle),
-                              ),
+                          ConstrainedBox(
+                            key: ValueKey(
+                                'cal-month-plus-${date.year}-${date.month}-${date.day}'),
+                            constraints:
+                                BoxConstraints(maxWidth: plusMaxWidth),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerRight,
+                              child: Text(plusDisplay,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: plusEffectiveStyle),
                             ),
                           ),
                       ],

@@ -100,10 +100,23 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
     super.dispose();
   }
 
+  /// U-3（v3.3.3 审计）：弹层打开期间任务已被外部删除 → 切缺失态占位。
+  bool _missing = false;
+
   void _onProviderChanged() {
     if (!mounted) return;
     final latest = widget.provider.byId(_task.id);
-    if (latest == null || identical(latest, _task)) return;
+    // U-3（v3.3.3 审计）：弹层打开期间任务被其它入口删除时，旧实现 `latest == null`
+    // 直接 return——弹层不关闭也不切缺失态，仍显示旧标题、循环日列表与可点菜单，
+    // 直到用户点击动作才在 provider 侧拿到 false/missing。
+    // 现切到 `_missing` 缺失占位（不渲染旧标题与菜单、动作全禁，只给「关闭」出口）：
+    // 相比直接 `Navigator.pop`，不会在上方叠有其它对话框 / 日期选择器时误 pop
+    // 无关路由，也更确定可控。
+    if (latest == null) {
+      if (!_missing) setState(() => _missing = true);
+      return;
+    }
+    if (identical(latest, _task)) return;
     setState(() => _task = latest);
   }
 
@@ -179,7 +192,12 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
     // P3-2（v3.3.2 审计）：进入动作前再向 provider 取一次实时态（不完全依赖
     // 构建帧快照 / 监听回调时机）——已跳过幂等早退；已完成日不进入改期 / 跳过，
     // 避免用陈旧 `_task` 走进 rescheduleOnceOccurrence 的已完成分支。
-    final latest = widget.provider.byId(_task.id) ?? _task;
+    final latest = widget.provider.byId(_task.id);
+    // U-3（v3.3.3 审计）：任务已被删除时不再回退到陈旧 `_task` 快照继续执行。
+    if (latest == null) {
+      if (context.mounted) showTaskMissingHint(context);
+      return;
+    }
     if (latest.skipDates.contains(Task.ymdKey(d))) return;
     // P3-4′（v3.2.9 审计）：**已完成**的日子不再允许跳过（含「移到下一天」）。
     // 跳过与完成互斥，`skipOccurrence` 必须清掉当天完成记录；菜单虽已按状态
@@ -357,6 +375,30 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
 
   @override
   Widget build(BuildContext context) {
+    // U-3（v3.3.3 审计）：任务已被外部删除 → 只展示缺失占位与「关闭」，不再渲染
+    // 旧任务标题、循环日列表或任何操作菜单。
+    if (_missing) {
+      return SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('任务已删除',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 8),
+              const Text('该任务已被删除，循环日预览不可用。',
+                  style: TextStyle(fontSize: 13, color: Colors.grey)),
+              const SizedBox(height: 16),
+              OutlinedButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('关闭'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     // P2-2（v2.8.8 审计）：必须用「不排除跳过」的窗口——否则 `skipDates` 命中的
     // 日子被 `repeatsOn` 过滤掉、已跳过行永不渲染，用户跳过一次后在本弹层既看不到
     // 也无法撤销（`skipped` 分支此前是不可达死代码）。

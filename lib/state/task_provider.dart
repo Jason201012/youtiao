@@ -3042,6 +3042,11 @@ class TaskProvider extends ChangeNotifier {
     if (_healPinyinIndexes()) {
       healed = true;
     }
+    // P3-3（v3.3.3 审计）：存量库里「今天及未来」的非循环日 legacy skip 键
+    // 在升级后首次启动一次性清掉并落盘（见 [_pruneNonCycleFutureSkips]）。
+    if (_healNonCycleFutureSkips()) {
+      healed = true;
+    }
     if (healed) {
       // P1-1（v3.1.3 审计）：load() 内的自愈只写任务表，绝不碰偏好。
       await _persistTasksOnly();
@@ -4462,6 +4467,70 @@ class TaskProvider extends ChangeNotifier {
     return t.copyWith(skipDates: Task.pruneHistory(rest, day) ?? rest);
   }
 
+  /// P3-3（v3.3.3 审计）：按 [ruleSource] 规则清理 [skipDates] 中「今天及未来」
+  /// 且在该规则下**不是循环日**的跳过键。
+  ///
+  /// 背景：v3.3.1 及更早版本允许在「非循环日已完成」的重复任务上点「仅此一次改期」，
+  /// 经 `skipOccurrence` 把非循环日写进 `skipDates`（导入 / 手改备份也可带入）。
+  /// v3.3.3 的 U-3 修复只在详情页「忽略」这类键（`isRepeatingToday &&`），数据本身
+  /// 未清：一旦用户把规则改到覆盖该日（如「每周一」改「每天」），`repeatsOn` 只查
+  /// `skipDates.contains` → 旧键立刻复活为真跳过，任务当天静默消失并反手显示
+  /// 「今天已跳过」。
+  ///
+  /// [ruleSource] 取谁决定清理基准（关键口径）：
+  /// - **规则变更**（`_applyTaskUpdate`）传 `old`（编辑前规则）：清掉「旧规则下本
+  ///   就不是循环日」的存量脏键（如每周一任务上的周五键）。若误按新规则 `next` 判，
+  ///   改成每天后周五已是循环日，脏键会被判为合法而保留、当场复活；而在旧规则下
+  ///   就是合法循环日的用户手动跳过不属于脏键，予以保留。
+  /// - **导入规范化 / load() 自愈**传任务自身：清掉当前规则下非循环日的跳过键。
+  ///
+  /// 过去（< 今天）的跳过键一律视为历史记录保留。
+  static List<String> _pruneNonCycleFutureSkips(
+      Task ruleSource, List<String> skipDates) {
+    if (skipDates.isEmpty) return skipDates;
+    final now = DateTime.now();
+    final todayKey = _ymd(DateTime(now.year, now.month, now.day));
+    final kept = <String>[];
+    for (final s in skipDates) {
+      if (s.compareTo(todayKey) < 0) {
+        kept.add(s); // 过去的历史跳过键保留
+        continue;
+      }
+      final d = _parseYmdSafe(s);
+      if (d != null && ruleSource.occursOnIgnoringSkip(d)) kept.add(s);
+    }
+    return kept.length == skipDates.length ? skipDates : kept;
+  }
+
+  static bool _repeatRuleChanged(Task a, Task b) =>
+      a.repeat != b.repeat ||
+      a.repeatUntil != b.repeatUntil ||
+      a.repeatInterval != b.repeatInterval ||
+      a.repeatAnchor != b.repeatAnchor ||
+      !_listEq(a.repeatWeekdays, b.repeatWeekdays) ||
+      a.monthlyDay != b.monthlyDay ||
+      a.monthlyWeekday != b.monthlyWeekday ||
+      a.monthlyWeekIndex != b.monthlyWeekIndex ||
+      a.monthlyFromEnd != b.monthlyFromEnd;
+
+  /// P3-3（v3.3.3 审计）：`load()` 启动自愈——清理存量数据库里「今天及未来」的
+  /// 非循环日 skip 键，返回是否有改动（由 `load()` 并入 `_persistTasksOnly()`）。
+  /// 不放进 `restoreFromJson`：备份恢复须逐字段保真，恢复后仍有详情页 U-3 守卫
+  /// 与下次编辑 / 冷启动自愈兜底。
+  bool _healNonCycleFutureSkips() {
+    var changed = false;
+    for (var i = 0; i < _tasks.length; i++) {
+      final t = _tasks[i];
+      if (t.skipDates.isEmpty) continue;
+      final cleaned = _pruneNonCycleFutureSkips(t, t.skipDates);
+      if (cleaned.length != t.skipDates.length) {
+        _tasks[i] = t.copyWith(skipDates: cleaned);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   /// 见 [_clearSkipFor]：完成态撤销时清掉某日的完成记录（并复位今天的完成态）。
   ///
   /// P3-3（v3.2.8 审计）：判据与 [Task.isDoneOn] **同源**——旧实现只看
@@ -4803,62 +4872,111 @@ class TaskProvider extends ChangeNotifier {
   ///
   /// P2-2（v3.0.7 审计）：旧实现 fire-and-forget `_persist()`，DB 异常时
   /// 「已暂停至 M/d」横幅照弹、重启回退且零反馈。现返回具名记录
-  /// `(until, saved)`：until 非空 + saved=false 时调用方先弹写入失败提示
-  /// （内存暂停已生效、全量写自愈，仍给横幅与撤销入口，与完成族同口径）。
-  Future<({DateTime? until, bool saved})> pauseRepeatsUntil(
+  /// `(until, saved, alreadySkipped)`：until 非空 + saved=false 时调用方先弹写入
+  /// 失败提示（内存暂停已生效、全量写自愈，仍给横幅与撤销入口，与完成族同口径）；
+  /// `until == null && alreadySkipped == true` 表示「窗口内有循环日但早已全部处于
+  /// 跳过状态、本次零新增跳过」，供详情页给出对应文案。
+  Future<({DateTime? until, bool saved, bool alreadySkipped})> pauseRepeatsUntil(
       String taskId, DateTime until) async {
     final i = _tasks.indexWhere((t) => t.id == taskId);
-    if (i == -1) return (until: null, saved: false);
+    if (i == -1) return (until: null, saved: false, alreadySkipped: false);
     final src = _tasks[i];
-    if (!src.isRepeating || src.repeatEnded) return (until: null, saved: true); // P3-4：已结束重复不空写
+    if (!src.isRepeating || src.repeatEnded) {
+      return (until: null, saved: true, alreadySkipped: false); // P3-4：已结束重复不空写
+    }
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
+    final todayKey = _ymd(today);
     var untilD = DateTime(until.year, until.month, until.day);
     // P3-3：重复结束日早于所选终点 → 以结束日为准（含当日）。
     final u = src.repeatUntil == null
         ? null
         : _parseYmdSafe(src.repeatUntil!);
     if (u != null && u.isBefore(untilD)) untilD = u;
-    if (untilD.isBefore(today)) return (until: null, saved: true);
+    if (untilD.isBefore(today)) {
+      return (until: null, saved: true, alreadySkipped: false);
+    }
+
     final set = <String>{...src.skipDates};
     // P3-2‴（v3.3.1 审计）：今天已完成时**不写今天**的跳过——语义上「今天
-    // 做完了，从明天起暂停」。旧实现从 today 起把窗口内循环日无条件写入
-    // skipDates，今天同时命中 doneDates 与 skipDates（双态并存）：预览里
-    // 今天行显示「已完成」，但 occurrence_sheet 的 `canToggleDone` 被
-    // `!skipped` 一票否决 → 菜单只剩「撤销跳过」、没有「标记未完成」，
-    // 用户无法在这一行取消完成。互斥原则（P2-1，v2.9.1）在暂停入口漏改。
+    // 做完了，从明天起暂停」。有效窗口从明天起算。
     final todayDone = src.isDoneOn(today);
-    // P3-2‴（v3.3.1 审计）：今天已完成时**不写今天**的跳过——语义上「今天
-    // 做完了，从明天起暂停」。旧实现从 today 起把窗口内循环日无条件写入
-    // skipDates，今天同时命中 doneDates 与 skipDates（双态并存）。
-    //
-    // U-2（v3.3.2 审计）：窗口内**没有任何会被实际跳过的循环日**时（最典型：
-    // 已完成今天 + 终点选今天）整体无操作——不写 pausedUntil、不动 skipDates，
-    // 返回 `(until: null, saved: true)`。旧实现照写 `pausedUntil = 今天` 并返回
-    // 今天，详情页随即显示「已暂停至 M/d，点按恢复」并弹「已暂停」横幅：实际
-    // 一天都没跳过、明天照常恢复，属操作反馈与事实不符。今天已完成时有效窗口
-    // 从明天起算（今天本身不写跳过）。
-    var anySkippedCycleDay = false;
+
+    // 1) P3-2（v3.3.3 审计）：重设（缩短）显式暂停窗口时，清掉「旧显式窗口内、
+    //    新窗口外」(untilD, oldExplicitEnd] 的循环日跳过键并作废对应撤销凭据。
+    //    旧实现只在 `set` 上做并集、从不删旧键，然后把 `pausedUntil` 改写为更早的
+    //    终点 → 12/28–12/30 在窗口外仍被静默跳过；且窗口过期后旧 `pausedUntilDate`
+    //    直接返回 null，连「恢复循环」入口都消失（ Probe A ）。
+    //    注：只针对显式 `pausedUntil` 窗口做缩短清理（手动单独跳过的未来日不由
+    //    本函数代管，与 resumeRepeats 清显式窗口的边界保持一致）。
+    // 旧窗口终点取 [Task.pausedUntilDate]（仅在显式 `pausedUntil` 字段非空时）：
+    // 既覆盖未过期窗口（显式终点），也覆盖「显式窗口已过期但 skipDates 仍有残留」
+    // 的存量态（回落推导出的残留循环日终点）——用户重设暂停窗口时一并清干净，
+    // 不会出现新 pausedUntil=+2 但 +3..+5 仍静默跳过的不一致。pausedUntil 为 null
+    // 时视为纯手动跳过场景，不代管清理。
+    final oldWindowEnd =
+        src.pausedUntil == null ? null : src.pausedUntilDate;
+    if (oldWindowEnd != null && oldWindowEnd.isAfter(untilD)) {
+      for (var d = addCalendarDays(untilD, 1);
+          !d.isAfter(oldWindowEnd);
+          d = addCalendarDays(d, 1)) {
+        if (src.occursOnIgnoringSkip(d)) {
+          final k = _ymd(d);
+          if (set.remove(k)) {
+            _skippedCompletionUndo.remove('$taskId|$k');
+          }
+        }
+      }
+    }
+
+    // 2) 写入新窗口循环日，并统计「真正新增」的跳过键（U-2）。
+    var windowCycleDays = 0;
+    var newlyAdded = false;
     for (var d = todayDone ? addCalendarDays(today, 1) : today;
         !d.isAfter(untilD);
         d = addCalendarDays(d, 1)) {
       // 用「忽略跳过」的纯日历判定：已被单独跳过的日子补写无害（集合去重）。
       if (src.occursOnIgnoringSkip(d)) {
-        anySkippedCycleDay = true;
-        set.add(_ymd(d));
+        windowCycleDays++;
+        final k = _ymd(d);
+        if (!src.skipDates.contains(k)) newlyAdded = true;
+        set.add(k);
       }
     }
-    if (!anySkippedCycleDay) return (until: null, saved: true);
-    if (todayDone) {
-      // 今天已完成：顺手清掉历史脏数据里同日残留的跳过键（完成优先），避免
-      // 暂停入口再次制造 / 保留同日双态。
-      set.remove(_ymd(today));
+
+    // 3) P3-4（v3.3.3 审计）：todayDone 的「清今日残留 skip」必须放在任何
+    //    no-op 早退**之前**。v3.3.2 的 U-2 早退插在清理之前，导致 legacy / 导入
+    //    带入的「今天已完成 + 今天仍在 skipDates」脏数据在点「暂停直到今天」时
+    //    原样残留，详情页同屏出现「今天已完成」与「已跳过至今天，点按恢复」。
+    if (todayDone && set.remove(todayKey)) {
       _dropSkipUndoFor(taskId, today);
     }
+
+    // U-2（v3.3.3 审计）：区分「新增跳过」与「早已跳过」。
+    // v3.3.2 的 `anySkippedCycleDay` 只看是否命中循环日，不区分该日是否早已在
+    // skipDates 里——手动跳过今天后再「暂停直到今天」会把 `pausedUntil` 写成今天，
+    // 横幅改报「已暂停至…」，实际没有新增任何一天被跳过。
+    // 显式窗口继续生效的条件：新窗口含循环日，且（有新增跳过，或原本就有未过期的
+    // 显式暂停窗口、本次只是调整终点，如 +5 → +2 的缩短）。
+    final keepWindow =
+        windowCycleDays > 0 && (newlyAdded || oldWindowEnd != null);
+    final nextPausedUntil = keepWindow ? _ymd(untilD) : null;
+
+    final skipChanged =
+        set.length != src.skipDates.length || !set.containsAll(src.skipDates);
+    if (!skipChanged && src.pausedUntil == nextPausedUntil) {
+      // 纯 no-op（零落盘）：不写 pausedUntil、不动 skipDates、返回 until=null。
+      return (
+        until: null,
+        saved: true,
+        alreadySkipped: !keepWindow && windowCycleDays > 0,
+      );
+    }
+
     final skip2 = set.toList()..sort();
     _tasks[i] = src.copyWith(
       skipDates: Task.pruneHistory(skip2, now) ?? skip2,
-      pausedUntil: _ymd(untilD), // P1-4：显式暂停窗口（展示 + 判定真源）
+      pausedUntil: nextPausedUntil, // P1-4：显式暂停窗口（展示 + 判定真源）
     );
     if (_tasks[i].isRepeating) {
       _cancelRemindersFor(_tasks[i].id);
@@ -4866,7 +4984,13 @@ class TaskProvider extends ChangeNotifier {
     }
     notifyListeners();
     final saved = await _persist();
-    return (until: untilD, saved: saved);
+    // keepWindow == false 但落盘了清理（如 P3-4 清掉今日残留）时，until 仍返回
+    // null，由调用方按 alreadySkipped 区分提示「已处于跳过状态」或「无需暂停」。
+    return (
+      until: keepWindow ? untilD : null,
+      saved: saved,
+      alreadySkipped: !keepWindow && windowCycleDays > 0,
+    );
   }
 
   /// T2-5 配套：恢复重复——清除暂停窗口内的跳过日（P2-5，v2.9.9 审计）。
@@ -5363,12 +5487,21 @@ class TaskProvider extends ChangeNotifier {
     Task applySrcMeta(Task t, int i) {
       final st = pick(statuses, i);
       if (st == null) return t;
-      return t.copyWith(
-        status: st,
-        completedAt: st == TaskStatus.done
-            ? (pick(completedAts, i) ?? t.completedAt)
-            : null,
-      );
+      if (st == TaskStatus.done) {
+        // P3-1（v3.3.3 审计）：新建导入写「已完成」与覆盖分支（_applyTaskUpdate）
+        // 同口径——补 completedAt（源未给时取 now，避免 status=done 但
+        // isDoneOn=false）、清完成日落点的同日 skip、重复任务把完成日落进
+        // doneDates（否则午夜重置后这次完成从完成统计 / 热力图 / streak 消失）。
+        final doneAt = pick(completedAts, i) ?? t.completedAt ?? DateTime.now();
+        var next = t.copyWith(status: TaskStatus.done, completedAt: doneAt);
+        final doneDay = _dateOnly(doneAt);
+        next = _clearSkipFor(next, doneDay);
+        if (next.isRepeating) {
+          next = next.copyWith(doneDates: _withDoneDate(next, true, doneDay));
+        }
+        return next;
+      }
+      return t.copyWith(status: st, completedAt: null);
     }
     // P2-4（v2.9.9 审计）：新增行先收集、最后一次性插入落库——旧实现逐行
     // addTask，每行各自 notifyListeners + _persist + 提醒重排（N 倍写放大），
@@ -5386,12 +5519,18 @@ class TaskProvider extends ChangeNotifier {
     // 跳过模式：后者丢弃计 skipped；覆盖模式：后者替换前者（后行为准）。
     final batchFp = <String, int>{};
     void addToBatch(Task t) {
+      // P3-3（v3.3.3 审计）：新建导入规范化——丢弃「今天及未来」在当前规则下
+      // 非循环日的跳过键（来源 EXDATE / 手改 CSV 带入的脏键），避免日后改规则时复活。
+      final cleaned = _pruneNonCycleFutureSkips(t, t.skipDates);
+      final norm = cleaned.length != t.skipDates.length
+          ? t.copyWith(skipDates: cleaned)
+          : t;
       if (fpIndex != null) {
-        final key = _fingerprintKey(t);
+        final key = _fingerprintKey(norm);
         final idx = batchFp[key];
         if (idx != null) {
           if (overwrite) {
-            toAdd[idx] = t;
+            toAdd[idx] = norm;
           } else {
             skipped++;
           }
@@ -5399,7 +5538,7 @@ class TaskProvider extends ChangeNotifier {
         }
         batchFp[key] = toAdd.length;
       }
-      toAdd.add(t);
+      toAdd.add(norm);
       added++;
     }
 
@@ -5714,6 +5853,33 @@ class TaskProvider extends ChangeNotifier {
       final doneDay = _dateOnly(doneAt);
       next = _clearSkipFor(next, doneDay);
       _dropSkipUndoFor(old.id, doneDay);
+      // P3-1（v3.3.3 审计）：重复任务的完成必须同步落进 doneDates（与
+      // markOccurrenceDone 同口径）——doneDates 才是重复任务完成历史的真源。
+      // 旧实现只写 completedAt：当天靠 isDoneOn 的「done && completedAt 同日」
+      // 历史判据显示完成，午夜重置把 status/completedAt 复位后，这次完成从
+      // completionDayCounts / completionEventDays（周报 / 月报 / 热力图 /
+      // 连续天数 / 成就）彻底消失。一次性任务无 occurrence 历史，维持 completedAt。
+      if (next.isRepeating) {
+        next = next.copyWith(doneDates: _withDoneDate(next, true, doneDay));
+      }
+    }
+    // P3-3（v3.3.3 审计）：重复规则变化时按 `old`（编辑前规则）清理「今天及未来」
+    // 本就不是循环日的存量脏键（防止改规则覆盖该日后复活为真跳过）并作废对应撤销
+    // 凭据；导入覆盖按合并后规则规范化。常规编辑（规则未变且非导入覆盖）不触碰
+    // skipDates；过去的历史跳过键一律保留。
+    final cleanedSkips = _repeatRuleChanged(old, next)
+        ? _pruneNonCycleFutureSkips(old, next.skipDates)
+        : (allowStatusChange
+            ? _pruneNonCycleFutureSkips(next, next.skipDates)
+            : next.skipDates);
+    if (cleanedSkips.length != next.skipDates.length) {
+      final keptSet = cleanedSkips.toSet();
+      for (final s in next.skipDates) {
+        if (!keptSet.contains(s)) {
+          _skippedCompletionUndo.remove('${next.id}|$s');
+        }
+      }
+      next = next.copyWith(skipDates: cleanedSkips);
     }
     _tasks[i] = next;
     // 截止时间或重复设置发生变化时，先取消旧调度再统一重排，避免状态不一致。
@@ -5744,14 +5910,18 @@ class TaskProvider extends ChangeNotifier {
         old.monthlyWeekIndex != anchored.monthlyWeekIndex ||
         old.monthlyFromEnd != anchored.monthlyFromEnd ||
         old.repeatUntil != anchored.repeatUntil ||
-        !_listEq(old.skipDates, anchored.skipDates) ||
+        // P3-1 / P3-3（v3.3.3 审计）：这里必须比对 `next`（完成/跳过互斥清理与
+        // 规则变化清理 skip 之后的最终态）而非 `anchored`（清理前的中间变量）——
+        // 否则 `status` 未变但 `doneDates` 被补写、或 `skipDates` 被互斥/规则清理
+        // 改动时，remindersChanged 漏判 → 提醒落点不重排。
+        !_listEq(old.skipDates, next.skipDates) ||
         // P3-3（v3.0.5 审计）：导入覆盖改写 doneDates（来源完成历史与本库不一致
         // 且 status 恰好未变）时，旧判定两个都不命中 → 不立即重排，重复提醒
         // 落点陈旧 ≤15 分钟（靠 _repeatContentSig 守护自愈）。落点计算依赖
         // isDoneOn 过滤（notification_service），doneDates 与 skipDates 同在
         // 「一切会影响提醒触发时刻/是否触发」的字段族，补入同口径比对。常规
         // 编辑路径 copyWith 不触碰 doneDates（恒等），本判定不会引入额外重排。
-        !_listEq(old.doneDates, anchored.doneDates);
+        !_listEq(old.doneDates, next.doneDates);
     // P3-3（v3.1.8 审计）：标题变化也要重排提醒。旧判定不含 title，改名后
     // 已排的一次性 / 重复提醒仍烘焙旧标题到点弹出（重复任务签名的 title
     // 段也要靠这次重排才会重算），用户按通知里的旧标题找不到任务，且标题

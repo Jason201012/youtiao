@@ -742,10 +742,12 @@ class Task {
   /// 升级不回退。单独的「跳过一次」不写 [pausedUntil]，不会命中本判定。
   bool get pausedToday => pausedUntilDate != null;
 
-  /// T2-5：暂停区间的结束日（date-only，含当天）；非暂停态返回 null。
+  /// T2-5：暂停区间的结束日（date-only，含当天）；非暂停态返回 null（派生自
+  /// [pauseDisplay]，见其实现注释）。
   ///
-  /// P1-4（v2.9.9 审计）：优先读显式 [pausedUntil]——窗口已过（< 今天）自然
-  /// 失效返回 null；窗口晚于 [repeatUntil] 时被夹到 repeatUntil（P3-3：暂停
+  /// P1-4（v2.9.9 审计）：优先读显式 [pausedUntil]——窗口已过（< 今天）且
+  /// 无未来残留跳过循环日时自然失效返回 null；窗口晚于 [repeatUntil] 时被夹到
+  /// repeatUntil（P3-3：暂停
   /// 「直到」晚于重复结束日不再夸大展示，写入侧 [TaskProvider.pauseRepeatsUntil]
   /// 同步夹取）。无字段（旧数据 / 单独「跳过今天」）时回退旧「从今天起连续
   /// 被跳过的循环日」推导：单独跳过的孤立未来日不撑长区间，超过一年
@@ -761,32 +763,42 @@ class Task {
   /// 「清今天及以后」的旧恢复口径等价，但不误伤窗口外的过去历史记录）。
   /// 已知取舍：孤立的单次「跳过某天」（无窗口语义）也会呈现暂停角标——
   /// 旧数据无显式字段无法区分，可恢复的误显远优于不可见/不可恢复。
-  DateTime? get pausedUntilDate {
-    // P3-11（v3.0.0 审计）：暂停窗口只对重复任务有语义——重复任务被编辑为
-    // 「不重复」后字段残留（或手改备份写入）时，显式分支会照常返回窗口终点，
-    // 非重复任务误显「已暂停至 M/d」角标且没有任何清除入口。在推导入口统一
-    // 守卫：非重复任务恒非暂停态。
-    if (!isRepeating) return null;
+  DateTime? get pausedUntilDate => pauseDisplay?.end;
+
+  /// P3-2（v3.0.1 审计）：暂停展示信息一次性取齐——`(end: 终点, derived: 是否
+  /// 回退推导)`；非暂停态返回 null。
+  ///
+  /// 回退推导态（窗口终点 = 未来最后一个被跳过的循环日）语义实为「跳过」而非
+  /// 「暂停」——UI 据此区分文案（「已跳过至 M/d」vs「已暂停至 M/d」）。
+  ///
+  /// P3-2（v3.3.3 审计）：显式 [pausedUntil] **已过期**（< 今天）时不再直接
+  /// 返回 null——旧实现不回落推导：一旦历史版本缩短暂停窗口把 `pausedUntil`
+  /// 改早、旧窗口多出的 `skipDates` 键残留下来，窗口一过 `pausedToday` 即变
+  /// false，详情页「恢复循环」入口与角标同时消失，而残留跳过键仍在让未来
+  /// 循环日静默不出现（`resumeRepeats` 也因 `pausedUntilDate == null` 幂等
+  /// 早退）。现过期后统一回落到下方的推导扫描：只要 `skipDates` 里仍有未来
+  /// 被跳过的循环日，就给出 `derived: true` 的可见恢复入口；无残留循环日键
+  /// 时 `last` 为 null，仍按自然恢复处理（v2.9.9 P1-4「窗口过期自然失效」
+  /// 语义不变）。[pausedUntilDate] 与 [pausedToday] 均直接派生自本 getter，
+  /// 保证三处口径恒一致且不会重复扫描。
+  ({DateTime end, bool derived})? get pauseDisplay {
+    // P3-11（v3.0.0 审计）：暂停窗口只对重复任务有语义；已结束重复（repeatUntil
+    // 早于今天）同样恒非暂停态。
+    if (!isRepeating || repeatEnded) return null;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final f = _parseYmdOrNull(pausedUntil);
-    if (f != null) {
-      if (f.isBefore(today)) return null; // 窗口已过：自然恢复
+    if (f != null && !f.isBefore(today)) {
       // P3-3（v2.9.9 审计）：重复早于窗口终点结束 → 以重复结束日为准。
       final u = repeatUntil == null ? null : _parseYmd(repeatUntil!);
       if (u != null && u.isBefore(f)) {
-        return u.isBefore(today) ? null : u;
+        return u.isBefore(today) ? null : (end: u, derived: false);
       }
-      return f;
+      return (end: f, derived: false);
     }
-    // —— 旧数据回退推导（v2.9.9 及更早的暂停 / 单独「跳过今天」）——
-    if (!isRepeating || repeatEnded) return null;
-    // P3-11（v3.0.0 审计）：非重复任务不应持有该字段（编辑切「不重复」/
-    // 结束重复时已清）；此处为回退推导入口，repeatEnded 已排除退场任务。
+    // —— 回退推导（无显式字段的旧数据 / 单独「跳过今天」/ 显式窗口已过期）——
     // P3-2（v3.0.1 审计）早退：推导窗口终点只能来自「被跳过的循环日」，
-    // skipDates 为空时结果恒为 null——无跳过记录的重复任务此前每次构建
-    // 行 / 角标都全量扫 3 年（1098 天），列表 / 看板任务多时是可避免的
-    // 重复计算。语义与逐位等价（空列表时循环体一次都不命中）。
+    // skipDates 为空时结果恒为 null，无需扫 3 年窗口。
     if (skipDates.isEmpty) return null;
     // P2-4 扫描窗上限与「暂停直到」选择器上限一致（3 年）。
     DateTime? last;
@@ -794,25 +806,7 @@ class Task {
       final d = DateTime(today.year, today.month, today.day + i);
       if (occursOnIgnoringSkip(d) && skipDates.contains(ymdKey(d))) last = d;
     }
-    return last;
-  }
-
-  /// P3-2（v3.0.1 审计）：暂停展示信息一次性取齐——`(end: 终点, derived: 是否
-  /// 回退推导)`；非暂停态返回 null。
-  ///
-  /// 回退推导态（无显式 [pausedUntil] 字段，窗口终点 = 未来最后一个被跳过的
-  /// 循环日）语义实为「跳过」而非「暂停」——UI 据此区分文案（「已跳过至 M/d」
-  /// vs「已暂停至 M/d」），不再把「经未来循环日预览提前跳过某天」（未发生
-  /// 任何暂停）误呈现为暂停态；「恢复循环」按钮的实际效果（撤销该次跳过）
-  /// 与文案口径随之对齐。UI 侧应改用本 getter 替代「判空 + 取值」分次调用
-  /// [pausedUntilDate]——推导态每次调用都全量扫 3 年，分次调用成倍放大。
-  ({DateTime end, bool derived})? get pauseDisplay {
-    final end = pausedUntilDate;
-    if (end == null) return null;
-    // 显式字段存在（含已过窗口被上面的分支消化）→ 非推导态；[pausedUntil]
-    // 由 fromJson 的 _sanitizeYmd 保证「要么 null、要么合法 yyyy-MM-dd」，
-    // 不存在「有值但不可解析」的中间态，故直接按裸字段判空即可。
-    return (end: end, derived: pausedUntil == null);
+    return last == null ? null : (end: last, derived: true);
   }
 
   /// [repeatsOn] 的「纯日历」判定：重复规则 + 结束日期，**不含** [skipDates]。
