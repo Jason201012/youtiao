@@ -581,9 +581,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
             // 内部 Padding 会被 deflate 成 0 宽、间距只剩 ~0.4dp。放到 Expanded 外侧并
             // 在预算里显式预留（`hidden > 0` 时 rowGaps=4：左 2dp + 右 2dp）后，无论农历
             // 被压到多窄（甚至 0 宽），农历右缘与「+N」左缘恒有精确 2.0dp 间距。
-            // 取舍（方案 B 实测口径）：360dp 1.0× 仍 9px「9+」、411dp 1.0× 仍「+10」；
-            // 360dp 2.0×（9px/8px「9+」均超剩余预算）与 320dp 1.0× 回落满高「+」，
-            // 411dp 2.0× 回落 9px「9+」，320dp 2.0× 保持「+」。无「+N」时仍只预留左 2dp。
+            // 无「+N」时只预留左 2dp；有「+N」时预留左右两处共 4dp。
             final double rowGaps = hidden > 0 ? 4.0 : 2.0;
             final dateNatural = _singleLineTextWidth(lctx, dateText, dateStyle);
             final dateMaxWidth =
@@ -594,19 +592,22 @@ class _CalendarScreenState extends State<CalendarScreen> {
             final plusNatural = hidden > 0
                 ? _singleLineTextWidth(lctx, plusText, plusStyle)
                 : 0.0;
-            // 放不下两位数 / 三位数的 +N 时，仍表达「还有 ≥9 条」而不是退化回
-            // 毫无数量语义的裸 +；连 + 都放不下（极端窄格 + 大字号）仍渲染 +，
-            // 由外层 FittedBox 轻微等比缩小（不挤压日期数字）。
-            //
-            // U-1（v3.3.3 审计）：旧实现只有「9px 完整 +N → 9px 9+ → 裸 +」三级，
-            // 320dp 1.0× 剩余约 8.15dp 放不下 9px「9+」（10.76dp）而退化裸「+」。
-            // 现四档（真实 Arial 实测）：
-            //   · 完整 +N 放得下 → 原样（411dp 1.0× / 411dp 2.0× 均为 +10）；
-            //   · 「9+」（9px）放得下 → 「9+」（360dp 1.0× / 360dp 2.0×）；
-            //   · 「9+」（8px 紧凑档）放得下 → 8px「9+」（320dp 1.0×）；
-            //   · 仍放不下（仅 320dp 2.0× 等极窄大字号，剩余 ~7.5dp 放不下任何
-            //     双字符文案的自然宽）→ 「+」，此时剩余宽已足够容纳 9px「+」
-            //     自然宽 6.56dp，不再被 FittedBox 压扁（实测 6.56×15.0dp 满高）。
+            // U-1（v3.3.5 审计）：放不下完整 +N 时优先保留「≥9 条」数量语义，同时
+            // 不回退农历↔「+N」的 2dp 外侧间距，也不挤压日期自然宽。
+            // v3.3.5 前一版把「9+」自然宽硬比较作为唯一准入，导致 360dp 2.0×（剩余
+            // ~11.2dp < 8px「9+」自然宽 11.45dp）与 320dp 1.0×（剩余 ~8.2dp <
+            // 9.62dp）回退为裸「+」，且旧注释仍声称「仍表达 ≥9 条」（自相矛盾）。
+            // 现档位（真实 Arial 实测）：
+            //   · 完整 +N 放得下 → 原样（411dp 1.0× 为 +10）；
+            //   · 9px「9+」自然宽放得下 → 9px「9+」（360dp 1.0×、411dp 2.0×）；
+            //   · 8px 紧凑「9+」自然宽放得下，或经 FittedBox 等比微缩后估算渲染高
+            //     ≥ 9.0dp → 8px「9+」（360dp 2.0× 微缩进 11.2dp，实测容器高 ~13.6dp；
+            //     320dp 1.0× 微缩进 8.2dp，实测容器高 ~9.4dp——小屏高 DPI 下字形仍
+            //     可辨，优于丢失数量语义的裸「+」）；
+            //   · 连微缩高度都 < 9.0dp 的极窄预算（320dp 2.0× 剩余仅 ~5.5dp，强塞
+            //     「9+」高度仅 ~6.4dp）→ 回落「+」（FittedBox 后实测高 ~12.5dp）。
+            // 所有档位 +N 容器与文字左缘均在外侧 SizedBox(2) 右侧，农历↔「+N」恒为
+            // 精确 2.0dp；日期数字保持自然宽优先。
             var plusDisplay = '';
             var plusEffectiveStyle = plusStyle;
             if (hidden > 0) {
@@ -616,11 +617,19 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   _singleLineTextWidth(lctx, '9+', plusStyle) <=
                       plusMaxWidth) {
                 plusDisplay = '9+';
-              } else if (hidden >= 10 &&
-                  _singleLineTextWidth(lctx, '9+', compactPlusStyle) <=
-                      plusMaxWidth) {
-                plusDisplay = '9+';
-                plusEffectiveStyle = compactPlusStyle;
+              } else if (hidden >= 10) {
+                final compactNatural = _singleLineTextSize(
+                    lctx, '9+', compactPlusStyle);
+                final fitScale = compactNatural.width > 0
+                    ? math.min(1.0, plusMaxWidth / compactNatural.width)
+                    : 1.0;
+                final scaledHeight = compactNatural.height * fitScale;
+                if (scaledHeight >= 9.0) {
+                  plusDisplay = '9+';
+                  plusEffectiveStyle = compactPlusStyle;
+                } else {
+                  plusDisplay = '+';
+                }
               } else {
                 plusDisplay = '+';
               }
@@ -1827,6 +1836,22 @@ double _singleLineTextWidth(
   final w = tp.width;
   tp.dispose();
   return w;
+}
+
+/// U-1（v3.3.5 审计）：与 [_singleLineTextWidth] 同源的整行尺寸测量，供紧凑「9+」
+/// 在 `FittedBox(scaleDown)` 微缩前估算渲染高度，避免极窄预算把双字符压到不可读。
+Size _singleLineTextSize(
+    BuildContext context, String text, TextStyle style) {
+  final tp = TextPainter(
+    text: TextSpan(
+        text: text, style: DefaultTextStyle.of(context).style.merge(style)),
+    maxLines: 1,
+    textDirection: ui.TextDirection.ltr,
+    textScaler: MediaQuery.textScalerOf(context),
+  )..layout();
+  final s = tp.size;
+  tp.dispose();
+  return s;
 }
 
 /// 月格实际生效的字号系数（P3-4，v3.2.8 审计）。

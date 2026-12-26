@@ -74,6 +74,18 @@ class TaskProvider extends ChangeNotifier {
   /// 是否已执行过「首启示例预置」决策。一旦置位（预置过 mock 或用户选过「从零开始」），
   /// 即便日后任务库被清空，[load] 也不再重新塞回 7 条 mock，避免「从零开始」后重启复活示例。
   static const String _kSeeded = 'samples_seeded_v1';
+  /// P3-1（v3.3.5 审计）：显式暂停窗口外「存量缩窗残留 skip」一次性迁移标记。
+  /// 本机迁移状态，不进备份白名单（[_backedUpPrefKeys] 白名单本就不含本键）。
+  /// 首次升级到本版的 `load()` 执行一次残留截断并落库成功后置 true；此后
+  /// `load()` 与 `pauseRepeatsUntil` 均不再按「窗口后紧邻连续被跳过循环日」
+  /// 指纹删键——该指纹无法区分存量残留与用户后来手动添加的紧邻跳过日。
+  static const String _kPauseWindowResidualHealed =
+      'pause_window_residual_healed_v335';
+  /// [_kPauseWindowResidualHealed] 的实例内存镜像，由 `load()` 同步维护。
+  /// `pauseRepeatsUntil` 必须保持「同步改内存 + notify、异步落盘」契约（调用方可能
+  /// 不 await 就连读 `_tasks`），故函数体内不能在改内存前 `await` prefs，改读本字段。
+  /// 默认 false 与「尚未迁移」一致（`restoreFromJson` 恢复的旧备份场景同样适用）。
+  bool _windowResidualMigrated = false;
 
   // ===== 稍后提醒时长（分钟）=====
   /// 点击通知「稍后提醒」后的顺延时长，默认 10 分钟。可选 10/30/60/120。
@@ -3047,15 +3059,29 @@ class TaskProvider extends ChangeNotifier {
     if (_healNonCycleFutureSkips()) {
       healed = true;
     }
-    // P3-1（v3.3.4 审计）：未过期显式暂停窗口之后紧邻的连续循环日残留键
-    // （≤v3.3.3 缩窗遗留）同样在启动时截断并落盘，避免窗口外循环日静默消失。
-    if (_healExplicitWindowResidualSkips()) {
+    // P3-1（v3.3.5 审计）：未过期显式暂停窗口外的存量残留截断改为**一次性迁移**。
+    // v3.3.4/v3.3.5 每次冷启动都跑 `_healExplicitWindowResidualSkips()`，把用户在
+    // 窗口之后紧邻位置手动跳过的循环日也当成存量残留静默删除（PROBE-A1/A2/A3）。
+    // 现用持久化标记只处理升级瞬间的存量：落库成功（或本次无改动）后才置位标记，
+    // 落库失败则不置位、下次启动重试，绝不出现「标记已写但库未更新」的永久漏修。
+    final residualMigrationDone =
+        prefs.getBool(_kPauseWindowResidualHealed) ?? false;
+    var migrationMarked = residualMigrationDone;
+    if (!residualMigrationDone && _healExplicitWindowResidualSkips()) {
       healed = true;
     }
     if (healed) {
-      // P1-1（v3.1.3 审计）：load() 内的自愈只写任务表，绝不碰偏好。
-      await _persistTasksOnly();
+      // P1-1（v3.1.3 审计）：任务数据本身只经 _persistTasksOnly() 写任务表，不走
+      // _persist() 顺带写设置；迁移完成标记作为本机布尔标志单独显式写 prefs。
+      final persisted = await _persistTasksOnly();
+      if (persisted && !residualMigrationDone) {
+        migrationMarked =
+            await prefs.setBool(_kPauseWindowResidualHealed, true);
+      }
+    } else if (!residualMigrationDone) {
+      migrationMarked = await prefs.setBool(_kPauseWindowResidualHealed, true);
     }
+    _windowResidualMigrated = migrationMarked;
     // P1-1 / P1-2 / P1-3（v3.1.3 审计）：偏好已在 load() 开头由 [_loadSettings]
     // 读取完毕（含 DB 读取失败的安全模式路径），此处不再重复读，也不允许
     // 任何写盘路径早于它。
@@ -4469,7 +4495,46 @@ class TaskProvider extends ChangeNotifier {
     final key = _ymd(day);
     if (!t.skipDates.contains(key)) return t;
     final rest = t.skipDates.where((s) => s != key).toList();
-    return t.copyWith(skipDates: Task.pruneHistory(rest, day) ?? rest);
+    final nextSkips = Task.pruneHistory(rest, day) ?? rest;
+    return _alignExplicitPauseWindowToSkips(
+        t, t.copyWith(skipDates: nextSkips), day);
+  }
+
+  /// U-2（v3.3.5 审计）：从跳过集合移除窗口内某日后，同步收缩/清除显式
+  /// [Task.pausedUntil]，使「已暂停至 X」的窗口元数据与实际跳过范围一致。
+  ///
+  /// 旧实现（`unskipOccurrence` 只删 `skipDates`、`_clearSkipFor` 也不动窗口字段）
+  /// 允许「`pausedUntil` 仍是 12/31、但 12/31 已被撤销跳过而重新出现」——
+  /// `pausedToday` / `pauseDisplay` 只看显式字段不看 `skipDates`，详情页与角标
+  /// 继续报「已暂停至 12/31」，终点当天任务却照常出现（PROBE-E1）。
+  ///
+  /// 口径（报告 U-2 建议）：仅当移除日位于**未过期显式窗口** `[today, pd.end]`
+  /// 内时，取窗口内仍被跳过的最晚循环日作为新 `pausedUntil`；窗口内已无被跳过的
+  /// 循环日则置 null（若窗口外仍有孤立手动跳过，`pauseDisplay` 自然回落为
+  /// `derived: true` 的「已跳过至…」，恢复入口仍可达且终点与实际一致）。
+  /// 窗口外移除、`pausedUntil == null` 或派生跳过态原样返回，保持幂等无副作用。
+  static Task _alignExplicitPauseWindowToSkips(
+      Task before, Task afterSkipsRemoved, DateTime removedDay) {
+    final pd = before.pauseDisplay;
+    if (pd == null || pd.derived) return afterSkipsRemoved;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final d0 = DateTime(removedDay.year, removedDay.month, removedDay.day);
+    if (d0.isBefore(today) || d0.isAfter(pd.end)) return afterSkipsRemoved;
+    // 防御手改备份写入超远终点：扫描上限与 pauseDisplay 推导一致（3 年）。
+    final limit = addCalendarDays(today, 366 * 3);
+    final scanEnd = pd.end.isAfter(limit) ? limit : pd.end;
+    final remaining = afterSkipsRemoved.skipDates.toSet();
+    DateTime? lastSkipped;
+    for (var d = today; !d.isAfter(scanEnd); d = addCalendarDays(d, 1)) {
+      if (afterSkipsRemoved.occursOnIgnoringSkip(d) &&
+          remaining.contains(_ymd(d))) {
+        lastSkipped = d;
+      }
+    }
+    final nextPausedUntil = lastSkipped == null ? null : _ymd(lastSkipped);
+    if (nextPausedUntil == before.pausedUntil) return afterSkipsRemoved;
+    return afterSkipsRemoved.copyWith(pausedUntil: nextPausedUntil);
   }
 
   /// P3-3（v3.3.3 审计）：按 [ruleSource] 规则清理 [skipDates] 中「今天及未来」
@@ -4562,15 +4627,15 @@ class TaskProvider extends ChangeNotifier {
     return remove;
   }
 
-  /// P3-1（v3.3.4 审计）：`load()` 启动自愈——显式 `pausedUntil` **未过期**的任务，
+  /// P3-1（v3.3.4 审计）/ P3-1（v3.3.5 审计）：显式 `pausedUntil` **未过期**的任务，
   /// 若 `skipDates` 中从窗口终点之后紧邻的循环日起存在连续被跳过段（≤v3.3.3
   /// 「暂停 +5 → 缩短 +2」遗留的 `pausedUntil=+2 / skip=+0..+5` 存量态），截断该
-  /// 连续残留段并保留 `pausedUntil` 不变，使界面「已暂停至窗口终点」与实际跳过
-  /// 范围一致（否则窗口过期前 +3..+5 静默跳过且无任何提示）。
+  /// 连续残留段并保留 `pausedUntil` 不变。
   ///
-  /// 与 [_healNonCycleFutureSkips] 同边界：只放 `load()`（含 `_persistTasksOnly`），
-  /// 不放进 `restoreFromJson`（备份恢复保真优先，恢复后可在重设暂停时由延长吸收
-  /// 分支或下次冷启动收口）。孤立手动跳过日不在连续段内，保持不动。
+  /// 本方法**只由 `load()` 在 [_kPauseWindowResidualHealed] 迁移标记未置位时调用一次**
+  /// （v3.3.5 修复：此前每次冷启动都跑，会把窗口后紧邻的手动跳过也删掉），
+  /// 不放进 `restoreFromJson`（备份恢复保真优先；迁移完成后恢复的存量残留保持
+  /// 备份原貌，后续显式窗口过期后由 `pauseDisplay` 回落推导给出可见恢复入口）。
   bool _healExplicitWindowResidualSkips() {
     var changed = false;
     final now = DateTime.now();
@@ -4858,16 +4923,16 @@ class TaskProvider extends ChangeNotifier {
         d.year == now.year && d.month == now.month && d.day == now.day;
     final ymd = _ymd(DateTime(d.year, d.month, d.day));
     final dayOnly = DateTime(d.year, d.month, d.day);
-    final hadSkip = _tasks[i].skipDates.contains(ymd);
+    final src = _tasks[i];
+    final hadSkip = src.skipDates.contains(ymd);
     if (!hadSkip && restoreDone == null) return true; // 未跳过，幂等
     // F-7：顺带把已过期的跳过日期一并清掉（历史版本可能留下超期条目）。
-    final remaining =
-        _tasks[i].skipDates.where((s) => s != ymd).toList();
+    final remaining = src.skipDates.where((s) => s != ymd).toList();
     var updated = hadSkip
-        ? _tasks[i].copyWith(
+        ? src.copyWith(
             skipDates: Task.pruneHistory(remaining, d) ?? remaining,
           )
-        : _tasks[i];
+        : src;
     // P3-4′（v3.2.9 审计）：还原 [skipOccurrence] 清掉的完成态——撤销跳过必须
     // 与跳过**严格互逆**。旧实现只删 skipDates，完成记录（doneDates 当日、
     // 任务级 status / completedAt）永久丢失，统计与连续天数少一天，
@@ -4889,6 +4954,12 @@ class TaskProvider extends ChangeNotifier {
         status: stored.status,
         completedAt: stored.completedAt,
       );
+    }
+    if (hadSkip) {
+      // U-2（v3.3.5 审计）：窗口内撤销跳过同步收缩/清除显式 `pausedUntil`
+      // （与 _clearSkipFor 共用同一真源）；后续编辑改规则重铺也以新窗口终点为界，
+      // 不会把刚撤销的尾部日期再次跳过去（与 P3-3 联动）。
+      updated = _alignExplicitPauseWindowToSkips(src, updated, dayOnly);
     }
     _tasks[i] = updated;
     // P2-2（v3.0.4 审计）：同 skipOccurrence，仅今日变更才撤当前调度。
@@ -4988,6 +5059,12 @@ class TaskProvider extends ChangeNotifier {
     }
 
     final set = <String>{...src.skipDates};
+    // P3-1（v3.3.5 审计）：「窗口后紧邻的连续被跳过循环日」既可能是 ≤v3.3.3 缩窗
+    // 遗留的存量残留，也可能是用户刚手动跳过的未来日。一次性迁移（`load()` 首启）
+    // 完成后（[_windowResidualMigrated] 已由 load 同步缓存），本函数不得再凭该
+    // 指纹删 oldWindowEnd / untilD 之外的键。这里同步读实例镜像、不 await prefs，
+    // 保持本函数「同步改内存并通知、异步落盘」的既有调用契约。
+    final windowResidualMigrated = _windowResidualMigrated;
     // P3-2‴（v3.3.1 审计）：今天已完成时**不写今天**的跳过——语义上「今天
     // 做完了，从明天起暂停」。有效窗口从明天起算。
     final todayDone = src.isDoneOn(today);
@@ -5012,6 +5089,20 @@ class TaskProvider extends ChangeNotifier {
           d = addCalendarDays(d, 1)) {
         if (src.occursOnIgnoringSkip(d)) {
           final k = _ymd(d);
+          if (set.remove(k)) {
+            _skippedCompletionUndo.remove('$taskId|$k');
+          }
+        }
+      }
+      // P3-2（v3.3.5 审计）：存量残留态（`pausedUntil=+2 / skip=+0..+5`）再缩短到
+      // +1 时，旧实现只删 (untilD, oldWindowEnd] = {+2}，把连续段在 +2 处打断成空洞，
+      // 结果界面「已暂停至 +1」而 +2 出现、+3..+5 又静默跳过，且指纹断裂连冷启动
+      // 自愈也救不回（PROBE-C1）。迁移未完成时额外用旧态 `src` 截断 `oldWindowEnd`
+      // 之后紧邻的连续残留段并作废凭据；迁移完成后窗口外键属于手动跳过，不越界删。
+      if (!windowResidualMigrated) {
+        final trailing = _trailingWindowResidualKeys(
+            src, oldWindowEnd, src.skipDates);
+        for (final k in trailing) {
           if (set.remove(k)) {
             _skippedCompletionUndo.remove('$taskId|$k');
           }
@@ -5050,7 +5141,13 @@ class TaskProvider extends ChangeNotifier {
     // `pausedUntil` 会推进到 +3 而 +4/+5 仍在窗口外静默跳过。
     // 这里在「延长段含循环日且全部已在 skipDates」时，截断紧接 untilD 之后的连续
     // 被跳过循环日段（[_trailingWindowResidualKeys]），孤立的手动跳过不受影响。
-    if (oldWindowEnd != null && untilD.isAfter(oldWindowEnd)) {
+    //
+    // P3-1（v3.3.5 审计）：延长吸收同样只在一次性迁移完成前启用。迁移完成后若照常
+    // 启用，用户暂停到 +2 后手动跳过紧邻的 +3/+4，再把窗口延长到 +3（延长段零新增，
+    // 因为 +3 已被手动跳过）时会把窗口外的 +4 手动跳过一并静默删掉（PROBE-B1）。
+    if (!windowResidualMigrated &&
+        oldWindowEnd != null &&
+        untilD.isAfter(oldWindowEnd)) {
       var extCycleDays = 0;
       var extNewlyAdded = false;
       for (var d = addCalendarDays(oldWindowEnd, 1);
@@ -6008,18 +6105,23 @@ class TaskProvider extends ChangeNotifier {
       }
       next = next.copyWith(skipDates: cleanedSkips);
     }
-    // P3-2（v3.3.4 审计）：暂停进行中修改重复规则时，按**新规则**重铺未过期显式
-    // 暂停窗口内的 skipDates。
-    // 旧实现只按 `old` 规则清「非循环日」键：「每周一暂停到 +10（skip 只含两个周一）
-    // → 改每天」后，窗口内其余日子不在 skipDates → 任务在除那两个周一外的每一天
-    // 照常出现（列表 / 日历 / 提醒都出现），而 `pausedToday` / 角标 / 详情页仍报
-    // 「已暂停至 X」（UI 与事实相反）。反向「每天暂停 → 改每周一」若只加不删，
-    // 旧 daily 窗口的非周一键也会残留在 skipDates。
-    // 现重写窗口日历区间 [今天, min(pausedUntil, repeatUntil)]（pd.end 已夹取）：
-    // 区间内旧键移除、按 `next` 新规则循环日补入并排序，作废被移除键的撤销凭据；
-    // 区间外（过去历史跳过与窗口末端之后的孤立未来手动跳过）保持不动，`pausedUntil`
-    // 不变，让「已暂停至 X」名副其实。与 pauseRepeatsUntil 同口径：今天已完成时
-    // 今天不写 skip，有效写入从明天起算。
+    // P3-2（v3.3.4 审计）/ P3-3、P3-4（v3.3.5 审计）：暂停进行中修改重复规则时，
+    // 重铺未过期显式暂停窗口内的 skipDates，并同时满足三条不变式：
+    // 1) 名副其实（v3.3.4 P3-2）：窗口内新规则循环日进入跳过态（修复「每周一暂停
+    //    → 改每天后其余日照常出现却仍报已暂停至 X」），旧窗口非新循环日键移除；
+    // 2) 尊重窗口内显式撤销/完成（P3-3，v3.3.5）：`old` 规则下本是循环日、但编辑前
+    //    `old.skipDates` 已不含它的日子（用户「撤销跳过」或标记完成留下的空洞），
+    //    重铺不得重新塞回；已完成日（`next.isDoneOn`）同样不写 skip（守完成/跳过
+    //    互斥）。对窗口尾部的撤销，U-2 已先把 `pausedUntil` 收缩到 +4 等最后跳过日，
+    //    尾部撤销日本身就在新窗口之外、天然不被触碰；
+    // 3) 字段与旧窗口尾残留收口（P3-4，v3.3.5）：同次编辑缩短 `repeatUntil` 时把
+    //    `pausedUntil` 夹紧到有效窗口终点 `pd.end`（= min(pausedUntil, repeatUntil)），
+    //    并清除旧显式窗口在 `(pd.end, oldWindowEnd]` 段内的旧循环日键——旧实现把
+    //    `d > pd.end` 的键一律当「窗口外」保留，导致 repeatUntil=+4 时 +5..+10 旧
+    //    窗口键残留、`pausedUntil=+10` 越界（PROBE-D3）。
+    // 窗口外（`> oldWindowEnd`）孤立手动跳过与过去历史跳过始终不动；若重铺后窗口
+    // 内已无任何循环日跳过键（如夹紧后窗口不含新规则循环日），则清空 `pausedUntil`，
+    // 不保留空窗口角标。
     if (_repeatRuleChanged(old, next) &&
         next.isRepeating &&
         !next.repeatEnded &&
@@ -6030,18 +6132,38 @@ class TaskProvider extends ChangeNotifier {
         final today2 = DateTime(now2.year, now2.month, now2.day);
         final todayDone2 = next.isDoneOn(today2);
         final startDay = todayDone2 ? addCalendarDays(today2, 1) : today2;
+        final winEnd = pd.end;
+        final oldPd = old.pauseDisplay;
+        final parsedOldPu =
+            old.pausedUntil == null ? null : _parseYmdSafe(old.pausedUntil!);
+        final oldWindowEnd = (oldPd != null && !oldPd.derived)
+            ? oldPd.end
+            : (parsedOldPu ?? winEnd);
+
         final rebuilt = <String>{};
         for (final s in next.skipDates) {
           final d = _parseYmdSafe(s);
-          if (d != null && !d.isBefore(today2) && !d.isAfter(pd.end)) {
-            continue; // 窗口区间内的旧键由下方按新规则重铺
-          }
+          if (d == null) continue;
+          final inNewWindow = !d.isBefore(today2) && !d.isAfter(winEnd);
+          final inOldWindowTail = winEnd.isBefore(oldWindowEnd) &&
+              d.isAfter(winEnd) &&
+              !d.isAfter(oldWindowEnd) &&
+              old.occursOnIgnoringSkip(d);
+          if (inNewWindow || inOldWindowTail) continue;
           rebuilt.add(s);
         }
+        var windowSkippedCycleDays = 0;
         for (var d = startDay;
-            !d.isAfter(pd.end);
+            !d.isAfter(winEnd);
             d = addCalendarDays(d, 1)) {
-          if (next.occursOnIgnoringSkip(d)) rebuilt.add(_ymd(d));
+          final k = _ymd(d);
+          final shouldSkip = next.occursOnIgnoringSkip(d) &&
+              !next.isDoneOn(d) &&
+              (!old.occursOnIgnoringSkip(d) || old.skipDates.contains(k));
+          if (shouldSkip) {
+            rebuilt.add(k);
+            windowSkippedCycleDays++;
+          }
         }
         for (final s in next.skipDates) {
           if (!rebuilt.contains(s)) {
@@ -6049,7 +6171,11 @@ class TaskProvider extends ChangeNotifier {
           }
         }
         final list2 = rebuilt.toList()..sort();
-        next = next.copyWith(skipDates: list2);
+        next = next.copyWith(
+          skipDates: list2,
+          pausedUntil:
+              windowSkippedCycleDays > 0 ? _ymd(winEnd) : null,
+        );
       }
     }
     _tasks[i] = next;
