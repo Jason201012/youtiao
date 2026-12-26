@@ -116,13 +116,25 @@ class _OccurrenceBodyState extends State<_OccurrenceBody> {
       if (!_missing) setState(() => _missing = true);
       return;
     }
-    if (identical(latest, _task)) return;
-    setState(() => _task = latest);
+    // U-3（v3.3.4 审计）：弹层打开期间任务被恢复（回收站恢复 / 撤销删除）时必须
+    // 同步退出缺失态——旧实现 `_missing` 只置 true 不复位，恢复后 `byId` 已有任务
+    // 弹层仍停在「任务已删除」；且把 `!_missing` 纳入 identical 早退判据，避免
+    // 极端情况下实例未变时跳过 setState。
+    if (identical(latest, _task) && !_missing) return;
+    setState(() {
+      _task = latest;
+      _missing = false;
+    });
   }
 
   void _refresh() {
     final latest = widget.provider.byId(_task.id);
-    if (latest != null && mounted) setState(() => _task = latest);
+    if (latest != null && mounted) {
+      setState(() {
+        _task = latest;
+        _missing = false;
+      });
+    }
   }
 
   bool _isDone(DateTime d) => _task.isDoneOn(d);

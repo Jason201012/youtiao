@@ -1026,13 +1026,24 @@ void main() {
       final today = dayOf(DateTime.now());
 
       // (宽, 外部 textScaler, 期望文案, 最小高度, 期望 fontSize)
+      // U-2（v3.3.4 审计）改口径说明：v3.3.3 把「+N」左 padding 删掉后，农历（右对齐）
+      // 与「+N」0dp 贴死。现改回「外侧独立 SizedBox(2) + 预算预留」（有 +N 时 rowGaps=4：
+      // 日期→农历 2dp + 农历→+N 2dp，均在 Expanded 外侧），确保任何挤压下两处间距恒为 2dp。
+      // 取舍（报告 U-2 建议方案 B 已预见需重跑本矩阵）：格内宽本就极窄（26～39dp），
+      // 2.0× 下日期自然宽达 16.5dp，多预留的 2dp 使部分极限档位回落：
+      //   · 360 1.0× 保持 9px「9+」；411 1.0× 保持完整「+10」；
+      //   · 360 2.0× 剩余 ~11.2dp 放不下 9px/8px「9+」（8px 实测 ~11.5dp）→ 回落满高「+」；
+      //   · 411 2.0× 完整「+10」放不下 → 9px「9+」（数量语义仍保留）；
+      //   · 320 1.0× 剩余 ~8.2dp 放不下 8px「9+」（9.62dp）→ 回落「+」；
+      //   · 320 2.0× 仍为「+」，在 ~5.5dp 剩余预算内 FittedBox 微缩（实测高 ~12.5 ≥ 12.0）。
+      // 日期自然宽（1.0× 13.85 / 2.0× 16.52）与无溢出保证均不变。
       final cases = <(double, double, String, double, double)>[
         (360, 1.0, '9+', 12.0, 9),
-        (360, 2.0, '9+', 12.0, 9), // 本轮修复：旧为裸 +
+        (360, 2.0, '+', 12.0, 9), // U-2：保农历↔+N 2dp 间距，360 2.0× 回落满高「+」
         (411, 1.0, '+10', 12.0, 9),
-        (411, 2.0, '+10', 12.0, 9), // 收回重复 2dp 间距后连完整 +10 都放得下
-        (320, 1.0, '9+', 10.5, 8), // 本轮修复：8px 紧凑档显示 9+，旧为裸 +
-        (320, 2.0, '+', 12.0, 9), // 极窄双字符放不下，但「+」不再被压扁（满高 15dp）
+        (411, 2.0, '9+', 12.0, 9), // U-2：完整 +10 超预算 → 9px「9+」（仍保数量语义）
+        (320, 1.0, '+', 12.0, 9), // U-2：8px「9+」超剩余预算 → 「+」
+        (320, 2.0, '+', 12.0, 9), // 「+」在剩余预算内微缩（实测高 ~12.5 ≥ 12）
       ];
 
       for (final c in cases) {
@@ -1070,6 +1081,22 @@ void main() {
         final dateBox = tester.getSize(find.byKey(dateKey(today)));
         expect(dateBox.width, greaterThanOrEqualTo(13.5),
             reason: 'U-1 配置 $label 日期数字必须保持自然宽，不被「+N」挤压');
+
+        // U-2（v3.3.4 审计）补盲区断言：农历右缘与「+N」左缘之间必须保有精确 2dp 视觉间距，
+        // 不得 0dp 贴死（v3.3.3 删左 Padding 后实测 4 组配置 gap == 0.0）。外侧 Container
+        // 边界与内层 Text 边界同时核对，防止仅靠 FittedBox 缩放对齐伪造间距。
+        final lunarFinder = find.byKey(ValueKey(
+            'cal-month-lunar-${today.year}-${today.month}-${today.day}'));
+        expect(lunarFinder, findsOneWidget, reason: '配置 $label 农历文案必须渲染');
+        final lunarRect = tester.getRect(lunarFinder);
+        final plusOuterRect = tester.getRect(find.byKey(plusKey(today)));
+        final plusRect = tester.getRect(plusTextFinder);
+        expect(plusOuterRect.left - lunarRect.right, closeTo(2.0, 0.01),
+            reason: 'U-2 配置 $label 「+N」容器与农历之间须保持 2dp（实测 '
+                '${plusOuterRect.left - lunarRect.right}）');
+        expect(plusRect.left - lunarRect.right, closeTo(2.0, 0.01),
+            reason: 'U-2 配置 $label 农历与「+N」文字之间须保持 2dp 间距（实测 '
+                '${plusRect.left - lunarRect.right}，lunar=$lunarRect plus=$plusRect）');
 
         // 卸载当前树，避免跨配置残留元素 / Provider 干扰下一次 pump。
         await tester.pumpWidget(const SizedBox.shrink());

@@ -600,11 +600,28 @@ class TaskDetailScreen extends StatelessWidget {
                           // 所选日晚于重复结束日时 Provider 会夹到 repeatUntil，
                           // 旧文案按用户选择的日期报，夸大暂停范围。
                           // P2-2（v3.0.7 审计）：pauseRepeatsUntil 返回
-                          // `(until, saved, alreadySkipped)`——saved=false 时先弹
+                          // `(until, saved, alreadySkipped, unchanged)`——saved=false 时先弹
                           // 写入失败提示（内存暂停已生效、全量写自愈），横幅与撤销照常给。
                           final r = await provider.pauseRepeatsUntil(
                               task.id, picked);
                           final eff = r.until;
+                          // U-1（v3.3.4 审计）：已暂停任务把终点重设回同一日期时，
+                          // provider 走纯 no-op 早退（`unchanged: true` 且 `until` 为当前
+                          // 生效终点）。旧实现只看 `eff == null` 把它落入「所选范围内没有
+                          // 需要暂停的循环日」，与窗口内实际多个循环日且仍处暂停态矛盾。
+                          // 此处如实提示当前暂停终点未改变，不弹「已暂停」撤销横幅（本次
+                          // 零变更，撤销无意义）；今天已完成 + 重选同终点变体同此口径。
+                          if (r.unchanged && eff != null) {
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                    '已暂停至 ${eff.month}月${eff.day}日（未改变）'),
+                                duration: const Duration(seconds: 3),
+                              ),
+                            );
+                            return;
+                          }
                           if (eff == null) {
                             if (!context.mounted) return;
                             if (!r.saved) {

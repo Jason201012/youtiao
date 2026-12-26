@@ -574,13 +574,17 @@ class _CalendarScreenState extends State<CalendarScreen> {
             final compactPlusStyle = TextStyle(fontSize: 8, color: ext.meta);
             final dateText = '$dayNum';
             final plusText = hidden > 0 ? '+$hidden' : '';
-            // 行内恒定间距：日期与右侧内容之间恒有 `SizedBox(width: 2)` 提供 2dp。
-            // U-1（v3.3.3 审计）：旧预算 rowGaps=4 在 `SizedBox(2)` 之外又给「+N」
-            // 叠了 2dp 左 padding——农历是 Expanded（被挤压时宽度归 0），这 2dp
-            // 纯属重复预留；去掉重复的左 padding 后「+N」多出 2dp 预算，使
-            // 360dp 2.0×（格内封顶 1.2×）能放下原尺寸「9+」、411dp 2.0× 直接放下
-            // 完整「+10」，同时 2dp 视觉间距保持不变。
-            const double rowGaps = 2;
+            // 行内间距：日期→农历由 `SizedBox(width: 2)` 提供；农历→「+N」的 2dp 由
+            // 「+N」前独立的 `SizedBox(width: 2)` 提供（放在 Expanded **外侧**）。
+            // U-2（v3.3.4 审计）：农历右间距不能放在 Expanded 内部 Padding——360dp 2.0×
+            // 等极窄配置下日期与「+N」自然宽之和几乎吃满格宽，Expanded 实测仅 ~0.4dp，
+            // 内部 Padding 会被 deflate 成 0 宽、间距只剩 ~0.4dp。放到 Expanded 外侧并
+            // 在预算里显式预留（`hidden > 0` 时 rowGaps=4：左 2dp + 右 2dp）后，无论农历
+            // 被压到多窄（甚至 0 宽），农历右缘与「+N」左缘恒有精确 2.0dp 间距。
+            // 取舍（方案 B 实测口径）：360dp 1.0× 仍 9px「9+」、411dp 1.0× 仍「+10」；
+            // 360dp 2.0×（9px/8px「9+」均超剩余预算）与 320dp 1.0× 回落满高「+」，
+            // 411dp 2.0× 回落 9px「9+」，320dp 2.0× 保持「+」。无「+N」时仍只预留左 2dp。
+            final double rowGaps = hidden > 0 ? 4.0 : 2.0;
             final dateNatural = _singleLineTextWidth(lctx, dateText, dateStyle);
             final dateMaxWidth =
                 math.min(dateNatural, math.max(0.0, box.maxWidth - rowGaps));
@@ -656,6 +660,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                               ? const SizedBox.shrink()
                               : Text(
                                   lunar.text,
+                                  key: ValueKey(
+                                      'cal-month-lunar-${date.year}-${date.month}-${date.day}'),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   textAlign: TextAlign.end,
@@ -674,8 +680,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         // 它与计划行抢位且优先，3 条任务时「计划 1.5h」被永久藏起来。
                         // P3-1‴（v3.3.1 审计）：只占日期自然宽之外的剩余宽度，
                         // 放不下时缩略 / 等比缩小，绝不再反过来把日期压成半个字。
-                        // 左侧不再叠 Padding(2)：上方恒有 SizedBox(width: 2)
-                        // 提供 2dp 间距，重复预留只会让「+N」平白少 2dp 预算。
+                        // U-2（v3.3.4 审计）：左侧 2dp 用 Expanded 外侧独立 SizedBox
+                        // 兑现，并在上方 plusMaxWidth 预留（rowGaps=4），确保农历被
+                        // 压到极窄时农历与「+N」仍恒有 2dp 间距、不贴死。
+                        if (hidden > 0) const SizedBox(width: 2),
                         if (hidden > 0)
                           ConstrainedBox(
                             key: ValueKey(
