@@ -600,10 +600,33 @@ class TaskDetailScreen extends StatelessWidget {
                           // 所选日晚于重复结束日时 Provider 会夹到 repeatUntil，
                           // 旧文案按用户选择的日期报，夸大暂停范围。
                           // P2-2（v3.0.7 审计）：pauseRepeatsUntil 返回
-                          // `(until, saved, alreadySkipped, unchanged)`——saved=false 时先弹
-                          // 写入失败提示（内存暂停已生效、全量写自愈），横幅与撤销照常给。
+                          // `(until, saved, alreadySkipped, unchanged, cancelledUntil)`——
+                          // saved=false 时先弹写入失败提示（内存暂停已生效、全量写自愈），
+                          // 横幅与撤销照常给。
                           final r = await provider.pauseRepeatsUntil(
                               task.id, picked);
+                          // P3-4（v3.3.6 审计）：「今天已完成 + 已暂停到未来」重选今天时，
+                          // provider 实际清掉了 +1..oldWindowEnd 的未来暂停窗口并返回
+                          // `cancelledUntil = 原终点`。旧实现落入下方 `eff == null` 分支，
+                          // 只弹「今天已完成，无需暂停」且无撤销，使用户误以为零变更
+                          // （PROBE-G1）。这里如实告知「已取消暂停」并给 10 秒撤销回退。
+                          final cancelledEnd = r.cancelledUntil;
+                          if (cancelledEnd != null) {
+                            if (!context.mounted) return;
+                            if (!r.saved) {
+                              showTaskPersistFailedHint(context,
+                                  provider: provider);
+                            }
+                            showUndoSnackBar(
+                              context,
+                              content: undoContent(
+                                  '已取消暂停（原至 ${cancelledEnd.month}月${cancelledEnd.day}日）'),
+                              onUndo: snapshot == null
+                                  ? null
+                                  : taskUndoAction(context, provider, [snapshot]),
+                            );
+                            return;
+                          }
                           final eff = r.until;
                           // U-1（v3.3.4 审计）：已暂停任务把终点重设回同一日期时，
                           // provider 走纯 no-op 早退（`unchanged: true` 且 `until` 为当前

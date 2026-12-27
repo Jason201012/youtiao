@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:todolist/models/task.dart';
 import 'package:todolist/screens/calendar_screen.dart';
 import 'package:todolist/screens/task_detail_screen.dart';
+import 'package:todolist/services/calendar_date.dart';
 import 'package:todolist/services/local_database.dart';
 import 'package:todolist/services/notification_service.dart';
 import 'package:todolist/state/focus_provider.dart';
@@ -235,10 +236,17 @@ void main() {
   Future<void> pickDateInOpenDialog(
       WidgetTester tester, DateTime target) async {
     final now = DateTime.now();
-    // showDatePicker 的 initialDate = now + 1 天，其所在月第一天：
-    final firstOfDisplayed = DateTime(now.year, now.month + 1, 1);
+    // U-1（v3.3.6 审计）：旧实现把初始显示月写死成 `DateTime(now.year, now.month + 1, 1)`，
+    // 误以为 `initialDate = now + 1 天` 总在「下个月」——只有今天是月末最后一天才成立。
+    // 12-27 时 initialDate 为 12-28（选择器仍显示 12 月），助手却按 2027-01 算得
+    // monthsAhead=0 不翻页，随后点到禁用的 12/1，目标 1/1 未选中 → 每月末约 4~5 天必红。
+    // 现按 `initialDate` 的实际日历加法结果取所在月第一天，与详情页 showDatePicker 同源。
+    final init = addCalendarDays(now, 1);
+    final firstOfDisplayed = DateTime(init.year, init.month, 1);
     final monthsAhead = (target.year - firstOfDisplayed.year) * 12 +
         (target.month - firstOfDisplayed.month);
+    expect(monthsAhead, greaterThanOrEqualTo(0),
+        reason: 'target（$target）不得早于选择器初始显示月（$firstOfDisplayed）');
     for (var i = 0; i < monthsAhead; i++) {
       final nextBtn = find.descendant(
           of: find.byType(DatePickerDialog),

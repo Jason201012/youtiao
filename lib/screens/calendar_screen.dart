@@ -601,11 +601,22 @@ class _CalendarScreenState extends State<CalendarScreen> {
             //   · 完整 +N 放得下 → 原样（411dp 1.0× 为 +10）；
             //   · 9px「9+」自然宽放得下 → 9px「9+」（360dp 1.0×、411dp 2.0×）；
             //   · 8px 紧凑「9+」自然宽放得下，或经 FittedBox 等比微缩后估算渲染高
-            //     ≥ 9.0dp → 8px「9+」（360dp 2.0× 微缩进 11.2dp，实测容器高 ~13.6dp；
-            //     320dp 1.0× 微缩进 8.2dp，实测容器高 ~9.4dp——小屏高 DPI 下字形仍
-            //     可辨，优于丢失数量语义的裸「+」）；
+            //     ≥ 9.0dp → 8px「9+」（360dp 2.0× 微缩进 11.2dp，实测容器高 ~13.6dp）；
             //   · 连微缩高度都 < 9.0dp 的极窄预算（320dp 2.0× 剩余仅 ~5.5dp，强塞
             //     「9+」高度仅 ~6.4dp）→ 回落「+」（FittedBox 后实测高 ~12.5dp）。
+            //
+            // U-3（v3.3.6 审计）「9.0dp 兜底档」已知取舍留痕（准入阈值 ≠ 设计建议阈值）：
+            // - 320dp 1.0× 走的就是 8px「9+」经 FittedBox 微缩的**兜底档**：估算微缩后高
+            //   刚过 9.0dp 准入线，实测容器高约 9.4dp（仅高出准入线 ~0.4dp），**低于**
+            //   设计建议可读高度 11.5dp（也低于 v3.3.4 矩阵原门槛 10.5dp），字体 glyph
+            //   约 6~7dp。启用它是为了在 320dp 小屏 1.0× 下保住「9+」（≥9 条）数量语义、
+            //   不退回裸「+」；
+            // - 代价：`_singleLineTextSize` 为估算高度，字体度量变化（换中文字体/厂商
+            //   字体）时 0.4dp 余量偏小；后续若调整中文字体需复核此档实测高度；
+            // - 收口条件：后续若通过农历字号 9→8.5 或日期行间距重排腾出约 2dp 预算，
+            //   应把本准入阈值由 9.0 提回 **11.5dp** 设计建议值，并同步收紧
+            //   `test/v333_audit_fix_test.dart` 与 `test/v335_audit_fix_test.dart`
+            //   中已分离标注的「准入门槛 9.0 / 设计建议门槛 11.5」断言。
             // 所有档位 +N 容器与文字左缘均在外侧 SizedBox(2) 右侧，农历↔「+N」恒为
             // 精确 2.0dp；日期数字保持自然宽优先。
             var plusDisplay = '';
@@ -624,7 +635,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     ? math.min(1.0, plusMaxWidth / compactNatural.width)
                     : 1.0;
                 final scaledHeight = compactNatural.height * fitScale;
-                if (scaledHeight >= 9.0) {
+                // U-3（v3.3.6 审计）：9.0 是**兜底档准入下限**而非设计建议可读高度
+                // （设计建议 11.5dp，见上方长注释）；320dp 1.0× 实测 ~9.4dp 已知
+                // 低于 11.5，后续腾出 ~2dp 预算后须收回 11.5。
+                const double compactFallbackAdmitHeight = 9.0;
+                if (scaledHeight >= compactFallbackAdmitHeight) {
                   plusDisplay = '9+';
                   plusEffectiveStyle = compactPlusStyle;
                 } else {

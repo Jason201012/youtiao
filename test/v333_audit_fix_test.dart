@@ -1025,7 +1025,17 @@ void main() {
 
       final today = dayOf(DateTime.now());
 
-      // (宽, 外部 textScaler, 期望文案, 最小高度, 期望 fontSize)
+      // U-3（v3.3.6 审计）：把「准入门槛」与「设计建议门槛」分开命名，避免旧版直接把
+      // 10.5 改成 9.0 而不留痕：
+      // - 设计建议可读高度 = 11.5dp（v3.3.5 报告建议值；v3.3.4 原矩阵为 10.5dp）；
+      // - 本版 320dp 1.0× 采用 8px「9+」FittedBox 微缩的「9.0dp 兜底准入档」保住数量语义，
+      //   实测 ~9.4dp（高于准入线仅 ~0.4dp，已知低于设计建议 11.5dp）。下方除断言
+      //   ≥ 准入下限外，另加「已知低于 11.5」棘轮留痕断言（一旦后续腾出预算达标即提醒
+      //   收紧回 11.5）。
+      const double kDesignRecommendMinHeight = 11.5;
+      const double kFallbackAdmitMinHeight = 9.0;
+
+      // (宽, 外部 textScaler, 期望文案, 准入最低高度, 期望 fontSize)
       // U-1（v3.3.5 审计）改口径说明：维持「外侧独立 SizedBox(2) + 预算预留」（有 +N 时
       // rowGaps=4），保证任何挤压下日期↔农历、农历↔「+N」两处间距恒为 2.0dp；同时允许
       // 8px 紧凑「9+」经 FittedBox 等比微缩（估算微缩后高 ≥ 9.0dp 即采用），修复 v3.3.5
@@ -1033,7 +1043,7 @@ void main() {
       //   · 360 1.0×：9px「9+」（实测高 ~13）；411 1.0×：完整「+10」；
       //   · 360 2.0×：8px「9+」微缩进 ~11.2dp 预算，实测高 ~13.6（≥12）；
       //   · 411 2.0×：完整 +10 超预算 → 9px「9+」（实测高 ≥12）；
-      //   · 320 1.0×：8px「9+」微缩进 ~8.2dp 预算，实测高 ~9.4（≥9.0，保住「≥9」语义）；
+      //   · 320 1.0×：8px「9+」微缩进 ~8.2dp 预算，实测高 ~9.4（≥ 兜底准入 9.0，< 设计建议 11.5）；
       //   · 320 2.0×：剩余 ~5.5dp 强塞「9+」高仅 ~6.4（<9），维持「+」（实测高 ~12.5）。
       // 日期自然宽（1.0× ≥13.5 / 2.0× ≥13.5）与无溢出保证均不变。
       final cases = <(double, double, String, double, double)>[
@@ -1041,7 +1051,7 @@ void main() {
         (360, 2.0, '9+', 12.0, 8), // U-1（v3.3.5）：8px「9+」微缩后实测高 ~13.6 ≥ 12
         (411, 1.0, '+10', 12.0, 9),
         (411, 2.0, '9+', 12.0, 9), // 完整 +10 超预算 → 9px「9+」（仍保数量语义）
-        (320, 1.0, '9+', 9.0, 8), // U-1（v3.3.5）：8px「9+」微缩后实测高 ~9.4 ≥ 9.0
+        (320, 1.0, '9+', kFallbackAdmitMinHeight, 8), // U-3（v3.3.6）：9.0 为兜底准入下限，非设计建议 11.5
         (320, 2.0, '+', 12.0, 9), // 「+」在剩余预算内微缩（实测高 ~12.5 ≥ 12）
       ];
 
@@ -1073,7 +1083,17 @@ void main() {
         final plusBox = tester.getSize(find.byKey(plusKey(today)));
         expect(plusBox.height, greaterThanOrEqualTo(c.$4),
             reason: 'U-1 配置 $label 的「+N」指示不得被 FittedBox 压扁'
-                '（实测高 ${plusBox.height}，阈值 ${c.$4}）');
+                '（实测高 ${plusBox.height}，准入阈值 ${c.$4}）');
+        if (w == 320 && s == 1.0) {
+          // U-3（v3.3.6 审计）已知债务棘轮留痕：本档为 9.0dp 兜底准入档，实测 ~9.4dp
+          // 已知低于设计建议 11.5dp。断言「当前确实低于设计建议」：一旦后续布局优化
+          // 使高度达到 11.5dp，本条立即失败，提醒同步把 calendar_screen.dart 的准入
+          // 阈值提回 11.5 并收紧全部门槛断言。
+          expect(plusBox.height, lessThan(kDesignRecommendMinHeight),
+              reason: 'U-3 留痕：320dp 1.0× 实测 ${plusBox.height} 已知低于设计建议 '
+                  '${kDesignRecommendMinHeight}dp（当前准入下限 ${kFallbackAdmitMinHeight}dp）。'
+                  '若此断言失败说明可读高度已改善，请将实现阈值提回 11.5dp 并移除此留痕断言');
+        }
         expect(plusWidget.style?.fontSize, c.$5,
             reason: 'U-1 配置 $label 字号档位核对');
 

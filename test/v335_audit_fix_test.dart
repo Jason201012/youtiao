@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:todolist/models/task.dart';
 import 'package:todolist/screens/calendar_screen.dart';
 import 'package:todolist/screens/task_detail_screen.dart';
+import 'package:todolist/services/calendar_date.dart';
 import 'package:todolist/services/local_database.dart';
 import 'package:todolist/services/notification_service.dart';
 import 'package:todolist/state/focus_provider.dart';
@@ -96,8 +97,16 @@ void main() {
     NotificationService.instance.clearOccurrenceMemo();
   });
 
-  Future<TaskProvider> buildWith(List<Task> tasks) async {
+  /// 构造任务 Provider。
+  /// U-2（v3.3.6 审计）：新增 `loadFirst` 变体——`true` 时先执行真实 `p.load()`（完成
+  /// 一次性迁移并把 `_windowResidualMigrated` 置为生产态 true），再 `restoreFromJson`
+  /// 恢复备份，复刻 App「启动 load → 恢复备份」真实链路，而不是只测未 load 的新实例。
+  Future<TaskProvider> buildWith(List<Task> tasks,
+      {bool loadFirst = false}) async {
     final p = TaskProvider();
+    if (loadFirst) {
+      await p.load();
+    }
     await p.restoreFromJson(
       jsonEncode({
         'version': 2,
@@ -420,36 +429,52 @@ void main() {
 
   // ── P3-2 存量残留态缩短窗口 ────────────────────────────────────
   group('P3-2 存量残留态缩短窗口收口', () {
-    test('PROBE-C1：存量 pausedUntil=+2 / skip=+0..+5 缩短到 +1 → 无空洞无残留，重启一致', () async {
+    test('PROBE-C1：存量 pausedUntil=+2 / skip=+0..+5 缩短到 +1 → 无空洞无残留，重启一致（含 loadFirst 真实链路）',
+        () async {
       final today = dayOf(DateTime.now());
-      final legacy = mk('r',
-          repeat: RepeatType.daily,
-          pausedUntil: Task.ymdKey(shiftDay(today, 2)),
-          skipDates: [
-            for (var n = 0; n <= 5; n++) Task.ymdKey(shiftDay(today, n)),
-          ]);
-      final p = await buildWith([legacy]); // restoreFromJson，迁移标记未置位
+      // U-2（v3.3.6 审计）：旧版只测 `buildWith`（未 load() 的新 provider），而 App 生产
+      // 恒为「先 load() 置迁移标记 → 再恢复旧备份」。此处同时跑未 load 与 loadFirst
+      // 两条链路，断言同一无空洞结果。
+      for (final loadFirst in <bool>[false, true]) {
+        LocalDatabase.resetMemoryForTest();
+        LocalDatabase.testUseMemory = true;
+        await resetPrefs();
+        final legacy = mk('r',
+            repeat: RepeatType.daily,
+            pausedUntil: Task.ymdKey(shiftDay(today, 2)),
+            skipDates: [
+              for (var n = 0; n <= 5; n++) Task.ymdKey(shiftDay(today, n)),
+            ]);
+        final p = await buildWith([legacy], loadFirst: loadFirst);
+        final sp = await SharedPreferences.getInstance();
+        if (loadFirst) {
+          expect(sp.getBool(migrationKey), isTrue,
+              reason: 'loadFirst=true 必须先经 load() 把一次性迁移标记置为生产态 true');
+          expect(p.byId('r')!.skipDates, hasLength(6),
+              reason: 'restoreFromJson 保真：恢复后原样保留备份内 6 个跳过键');
+        }
 
-      final r = await p.pauseRepeatsUntil('r', shiftDay(today, 1));
-      expect(r.until, shiftDay(today, 1));
-      final t = p.byId('r')!;
-      expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 1)));
-      expect(t.skipDates.toSet(), <String>{
-        Task.ymdKey(today),
-        Task.ymdKey(shiftDay(today, 1)),
-      }, reason: '旧窗口内 (untilD, oldWindowEnd] 与旧终点后连续残留段都必须清掉');
-      expect(t.repeatsOn(shiftDay(today, 2)), isTrue,
-          reason: '+2 不得变成「孤立出现一天」的断裂空洞——它与 +3..+5 一致恢复');
-      for (var n = 3; n <= 5; n++) {
-        expect(t.repeatsOn(shiftDay(today, n)), isTrue,
-            reason: '+$n 旧窗口残留必须一并清掉、不再静默消失');
+        final r = await p.pauseRepeatsUntil('r', shiftDay(today, 1));
+        expect(r.until, shiftDay(today, 1), reason: 'loadFirst=$loadFirst');
+        final t = p.byId('r')!;
+        expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 1)));
+        expect(t.skipDates.toSet(), <String>{
+          Task.ymdKey(today),
+          Task.ymdKey(shiftDay(today, 1)),
+        }, reason: 'loadFirst=$loadFirst：旧窗口内 (untilD, oldWindowEnd] 与旧终点后连续残留段都必须清掉');
+        expect(t.repeatsOn(shiftDay(today, 2)), isTrue,
+            reason: '+2 不得变成「孤立出现一天」的断裂空洞——它与 +3..+5 一致恢复');
+        for (var n = 3; n <= 5; n++) {
+          expect(t.repeatsOn(shiftDay(today, n)), isTrue,
+              reason: '+$n 旧窗口残留必须一并清掉、不再静默消失');
+        }
+        expect(t.pauseDisplay, (end: shiftDay(today, 1), derived: false));
+
+        final p2 = TaskProvider();
+        await p2.load();
+        expect(p2.byId('r')!.skipDates.toSet(), t.skipDates.toSet());
+        expect(p2.byId('r')!.repeatsOn(shiftDay(today, 3)), isTrue);
       }
-      expect(t.pauseDisplay, (end: shiftDay(today, 1), derived: false));
-
-      final p2 = TaskProvider();
-      await p2.load();
-      expect(p2.byId('r')!.skipDates.toSet(), t.skipDates.toSet());
-      expect(p2.byId('r')!.repeatsOn(shiftDay(today, 3)), isTrue);
     });
 
     test('存量残留缩短到 +0（今天）→ 仅保留今天窗口键，+1..+5 全部恢复', () async {
@@ -742,31 +767,45 @@ void main() {
         repeatUntil: Task.ymdKey(shiftDay(today, 4)),
       ));
 
-      final expectedUntil = shiftDay(today, 4);
+      final winEnd = shiftDay(today, 4);
       final t = p.byId('r')!;
-      expect(t.pausedUntil, Task.ymdKey(expectedUntil),
-          reason: 'P3-4：pausedUntil 字段本身必须夹紧到 repeatUntil（修前仍残留 +10）');
-      expect(t.repeatUntil, Task.ymdKey(expectedUntil));
-      expect(t.pauseDisplay, (end: expectedUntil, derived: false));
+      expect(t.repeatUntil, Task.ymdKey(winEnd));
 
-      // [today, today+4] 共 5 个连续自然日，必含且仅含 1 个周六；旧窗口尾 +5..+10 键全部清除。
+      // U-1（v3.3.6 审计）：旧用例断言「[today, today+4] 必有 1 个周六」，但 5 个连续
+      // 自然日只在今天是周二~周六时才含周六；周日/周一不含周六 → 窗口内无新循环日，
+      // 实现按 P3-4 设计清空 pausedUntil 与跳过键。这里不写死星期假设，按实际周六
+      // 存在与否分别断言两条合法分支（空窗分支恰好正向覆盖「无循环日 → 清空窗口」，
+      // 不跳过）：重铺后窗口终点字段为 winEnd（= min(原暂停+10, repeatUntil+4) = +4）。
       final expectedSaturdays = <String>[
-        for (var d = today; !d.isAfter(expectedUntil); d = shiftDay(d, 1))
+        for (var d = today; !d.isAfter(winEnd); d = addCalendarDays(d, 1))
           if (d.weekday == DateTime.saturday) Task.ymdKey(d),
       ];
-      expect(expectedSaturdays, hasLength(1));
-      expect(t.skipDates.toSet(), expectedSaturdays.toSet());
+      expect(expectedSaturdays.length, lessThanOrEqualTo(1),
+          reason: '5 个连续自然日至多含 1 个周六（数学恒真，标注用）');
       for (var n = 5; n <= 10; n++) {
         expect(t.skipDates, isNot(contains(Task.ymdKey(shiftDay(today, n)))),
-            reason: '旧显式窗口在 repeatUntil 之后的残留键 +$n 必须清除');
+            reason: '旧显式窗口在 repeatUntil 之后的残留键 +$n 必须清除（与星期无关）');
       }
 
       final p2 = TaskProvider();
       await p2.load();
       final t2 = p2.byId('r')!;
-      expect(t2.pausedUntil, Task.ymdKey(expectedUntil));
-      expect(t2.skipDates.toSet(), expectedSaturdays.toSet(),
-          reason: '落库后冷启动重载保持一致的字段与跳过集合');
+      if (expectedSaturdays.isEmpty) {
+        expect(t.pausedUntil, isNull,
+            reason: '今天=${today.weekday}：[today, +4] 不含周六，窗口内无新规则循环日 → pausedUntil 清空');
+        expect(t.pauseDisplay, isNull);
+        expect(t.skipDates, isEmpty);
+        expect(t2.pausedUntil, isNull, reason: '冷启动重载后空窗字段仍一致');
+        expect(t2.skipDates, isEmpty);
+      } else {
+        expect(t.pausedUntil, Task.ymdKey(winEnd),
+            reason: 'P3-4：有循环日被跳过时，pausedUntil 字段夹紧到有效窗口终点 repeatUntil(+4)');
+        expect(t.pauseDisplay, (end: winEnd, derived: false));
+        expect(t.skipDates.toSet(), expectedSaturdays.toSet());
+        expect(t2.pausedUntil, Task.ymdKey(winEnd));
+        expect(t2.skipDates.toSet(), expectedSaturdays.toSet(),
+            reason: '落库后冷启动重载保持一致的字段与跳过集合');
+      }
     });
 
     test('P3-4 边界：缩短 repeatUntil + 改规则时，窗口外孤立手动跳过保留、窗口内旧键按新规则收口', () async {
@@ -806,9 +845,12 @@ void main() {
       addTearDown(tester.view.reset);
 
       final today = dayOf(DateTime.now());
+      // U-3（v3.3.6 审计）：元组第三项为「兜底准入下限」（非设计建议门槛 11.5dp）——
+      // 320 1.0× 的 9.0 仅对应实现放行下限（实测 ~9.4dp，已知低于设计建议 11.5dp，
+      // 留痕断言见 v333 六组矩阵用例与 calendar_screen.dart 的 U-3 注释）。
       final configs = <(double, double, double)>[
         (360, 2.0, 12.0), // 微缩后实测 ~13.6dp
-        (320, 1.0, 9.0), // 微缩后实测 ~9.4dp
+        (320, 1.0, 9.0), // 兜底准入下限 9.0（非设计建议 11.5），实测 ~9.4dp
       ];
 
       for (final cfg in configs) {
