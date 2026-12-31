@@ -596,6 +596,12 @@ class TaskDetailScreen extends StatelessWidget {
                           // 快照取**操作时刻**的当前对象：暂停期间若他处又改过
                           // 任务，撤销按暂停前状态整体回滚（与看板 _cycle 同构）。
                           final snapshot = provider.byId(task.id);
+                          // P3-1（v3.3.7 审计）：`pauseRepeatsUntil` 会清掉被取消窗口
+                          // 对应的「窗口内显式撤销记录」（prefs）。点撤销时仅回滚 Task
+                          // 快照会让这些记录永久丢失（撤销后规则往返复活已撤销日），
+                          // 故在操作前同步留底，撤销时随快照一并写回。
+                          final unskipsBefore =
+                              provider.pauseExplicitUnskipsSnapshotFor(task.id);
                           // P3-3（v3.9.9 审计）：提示用**实际生效**的暂停终点——
                           // 所选日晚于重复结束日时 Provider 会夹到 repeatUntil，
                           // 旧文案按用户选择的日期报，夸大暂停范围。
@@ -623,7 +629,10 @@ class TaskDetailScreen extends StatelessWidget {
                                   '已取消暂停（原至 ${cancelledEnd.month}月${cancelledEnd.day}日）'),
                               onUndo: snapshot == null
                                   ? null
-                                  : taskUndoAction(context, provider, [snapshot]),
+                                  : taskUndoAction(context, provider, [snapshot],
+                                      restoreExplicitUnskips: {
+                                        task.id: unskipsBefore,
+                                      }),
                             );
                             return;
                           }
@@ -696,7 +705,10 @@ class TaskDetailScreen extends StatelessWidget {
                             // （落盘失败不再误报「撤销已失效」，一行换一行）。
                             onUndo: snapshot == null
                                 ? null
-                                : taskUndoAction(context, provider, [snapshot]),
+                                : taskUndoAction(context, provider, [snapshot],
+                                    restoreExplicitUnskips: {
+                                      task.id: unskipsBefore,
+                                    }),
                           );
                         },
                         icon: const Icon(Symbols.pause_circle, size: 18),
@@ -711,6 +723,10 @@ class TaskDetailScreen extends StatelessWidget {
                         OutlinedButton.icon(
                           onPressed: () async {
                             final snapshot = provider.byId(task.id);
+                            // P3-1（v3.3.7 审计）：同暂停侧，恢复循环清了显式撤销记录，
+                            // 撤销时一并还原，避免「恢复循环→撤销→规则往返」丢空洞。
+                            final unskipsBefore =
+                                provider.pauseExplicitUnskipsSnapshotFor(task.id);
                             // P2-2（v3.0.7 审计）：resumeRepeats 透传落盘结果。
                             final ok = await provider.resumeRepeats(task.id);
                             if (!ok && context.mounted) {
@@ -732,7 +748,10 @@ class TaskDetailScreen extends StatelessWidget {
                               onUndo: snapshot == null
                                   ? null
                                   : taskUndoAction(
-                                      context, provider, [snapshot]),
+                                      context, provider, [snapshot],
+                                      restoreExplicitUnskips: {
+                                        task.id: unskipsBefore,
+                                      }),
                             );
                           },
                           icon: const Icon(Symbols.play_circle, size: 18),

@@ -873,6 +873,11 @@ class RestoreBlobsStats {
   int templatesRestored = 0;
   int templatesTotal = 0;
   int get templatesFailed => templatesTotal - templatesRestored;
+
+  /// P2-1（v3.3.7 审计）：恢复备份时检测到「显式暂停窗口外仍有紧邻连续跳过段 /
+  /// 空洞尾巴」的任务条数。这些形态与合法手动跳过同形，自本轮起**只提示、不自动删**；
+  /// 由 `TaskProvider.restoreFromJson` 写入，backup_sheet 在结果提示（非失败项）中告知用户。
+  int suspectedPauseResidualTasks = 0;
   int get total => oversize + skipped;
   bool get hasSkipped => total > 0 || truncated;
 

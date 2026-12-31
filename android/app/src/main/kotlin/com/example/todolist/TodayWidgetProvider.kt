@@ -17,11 +17,18 @@ import java.util.Calendar
 import java.util.TimeZone
 
 /**
- * 桌面小组件（4×2）：展示「今日相关」任务列表（未完成 且 [循环命中今天 ∨ 一次性任务今天到期 ∨ 已逾期]）。
+ * 桌面小组件（4×2）：展示「今日相关」任务列表
+ * （未完成 且 [循环命中今天 ∨ 一次性任务今天到期 ∨ 已逾期 ∨ 无截止日的一次性未完成任务]）。
  *
  * 新P3-5（v2.9.7 审计）：已结束的重复任务不再展示（App 侧 `_effectiveDue` 中性化
  * 会把它们中性地落进「今天」分区，但小组件名额仅 8 个，已退场任务占位会把
  * 真正的今日任务挤出列表）。重复任务 meta 显示当天时刻（repeatMinute → HH:mm）。
+ *
+ * U-1（v3.3.7 补充复审 2026-12-31）：无截止日期的一次性未完成任务此前被小组件排除，
+ * 但 App 首页（「无截止日期的任务归入『今天』」）、`isTaskEventOn` 与 `TodayAggregate`
+ * 都把它算入今日待办，造成「App 今天有、桌件没有」。现纳入同一口径：同样要求
+ * `isActive`（未完成且 `doneDates` 不含今天），排序沿用置顶优先 + order 升序并受
+ * 8 条上限约束（与首页「今天」内排序同源；逾期任务仍在小组件中一并展示）。
  *
  * 与 App 内首页同源：直接跨进程只读打开 youtiao.db（复用 :guard 进程的 WAL + busy_timeout + 重试三件套），
  * 不引入 home_widget 等第三方包。点击任务项经 MainActivity 的 EXTRA_TASK_ID → MethodChannel → Dart
@@ -147,7 +154,7 @@ class TodayWidgetProvider : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-        /** 读库筛出今日相关任务：未完成 且 [循环命中今天 ∨ 今天到期 ∨ 已逾期]，置顶优先、order 升序，取前 8。 */
+        /** 读库筛出今日相关任务：未完成 且 [循环命中今天 ∨ 今天到期 ∨ 已逾期 ∨ 无截止一次性未完成]，置顶优先、order 升序，取前 8。 */
         private fun readTodayTasks(context: Context): List<WidgetTask> {
             val dbFile = runCatching { context.getDatabasePath(kDbName) }.getOrNull()
             if (dbFile == null || !dbFile.exists()) return emptyList()
@@ -215,7 +222,10 @@ class TodayWidgetProvider : AppWidgetProvider() {
             // 「逾期」标签、未解决占位）。不再复刻该中性化。
             // P2-10（v2.9.6 审计）：与 App 侧口径对齐（`Task.isOverdue`）——
             // 一次性任务「今天到期 ∨ 已逾期」显示，未来截止不显示。
-            val due = datePart(obj.opt("dueDate")) ?: return false
+            // U-1（v3.3.7 补充复审 2026-12-31）：无 dueDate 的一次性任务在此不再一律排除——
+            // 能走到这里的均通过 `isActive`（任务未完成、doneDates 不含今天），与
+            // Dart `isTaskEventOn`「非重复、无 dueDate、未完成 → true」及首页「今天」分区一致。
+            val due = datePart(obj.opt("dueDate")) ?: return true
             return due <= today
         }
 

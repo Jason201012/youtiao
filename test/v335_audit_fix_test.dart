@@ -429,12 +429,19 @@ void main() {
 
   // ── P3-2 存量残留态缩短窗口 ────────────────────────────────────
   group('P3-2 存量残留态缩短窗口收口', () {
-    test('PROBE-C1：存量 pausedUntil=+2 / skip=+0..+5 缩短到 +1 → 无空洞无残留，重启一致（含 loadFirst 真实链路）',
+    test('PROBE-C1：缩短 pausedUntil=+2 / skip=+0..+5 到 +1 的迁移前后分口径行为（含 loadFirst 真实链路）',
         () async {
       final today = dayOf(DateTime.now());
       // U-2（v3.3.6 审计）：旧版只测 `buildWith`（未 load() 的新 provider），而 App 生产
       // 恒为「先 load() 置迁移标记 → 再恢复旧备份」。此处同时跑未 load 与 loadFirst
-      // 两条链路，断言同一无空洞结果。
+      // 两条链路。
+      // P2-1（v3.3.7 审计）口径修正：v3.3.6/v3.3.7 曾要求两条链路都在缩短时连带删掉
+      // `oldWindowEnd` 之后的 +3..+5；v3.3.7 报告实证「窗口后连续跳过」与合法手动跳过
+      // 完全同形，自动删除会把健康备份里的手动跳过静默删掉（PROBE-1）。现改回与报告
+      // 认可的无回归基线 v3.3.6（V336-CMP-1）一致：迁移已完成（loadFirst=true）后
+      // 只清「旧显式窗口内、新窗口外」(untilD, oldWindowEnd] 的键，窗口外键一律保留，
+      // 恢复结果给出提示；仅迁移尚未执行（_windowResidualMigrated=false）的导入兜底
+      // 分支保留迁移前连续残留截断。
       for (final loadFirst in <bool>[false, true]) {
         LocalDatabase.resetMemoryForTest();
         LocalDatabase.testUseMemory = true;
@@ -458,22 +465,44 @@ void main() {
         expect(r.until, shiftDay(today, 1), reason: 'loadFirst=$loadFirst');
         final t = p.byId('r')!;
         expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 1)));
-        expect(t.skipDates.toSet(), <String>{
-          Task.ymdKey(today),
-          Task.ymdKey(shiftDay(today, 1)),
-        }, reason: 'loadFirst=$loadFirst：旧窗口内 (untilD, oldWindowEnd] 与旧终点后连续残留段都必须清掉');
-        expect(t.repeatsOn(shiftDay(today, 2)), isTrue,
-            reason: '+2 不得变成「孤立出现一天」的断裂空洞——它与 +3..+5 一致恢复');
-        for (var n = 3; n <= 5; n++) {
-          expect(t.repeatsOn(shiftDay(today, n)), isTrue,
-              reason: '+$n 旧窗口残留必须一并清掉、不再静默消失');
+        if (loadFirst) {
+          // 生产链路（迁移已完成）：窗口外键按用户数据保留（与 v3.3.6 V336-CMP-1 一致）。
+          expect(t.skipDates.toSet(), <String>{
+            for (var n = 0; n <= 5; n++)
+              if (n != 2) Task.ymdKey(shiftDay(today, n)),
+          }, reason: 'loadFirst=true：缩短只清 (untilD, oldWindowEnd] 的 +2，窗口外 +3..+5 不得被静默删除');
+          expect(t.repeatsOn(shiftDay(today, 2)), isTrue);
+          // 用户若确认这些都是旧残留：resumeRepeats 先清当前显式窗口，窗口外键随即
+          // 回落为可见的派生跳过态（derived: true，详情页仍显示「点按恢复」入口），
+          // 再次恢复即清净——全程可见可控，绝不静默删键也不会变成不可见残留。
+          await p.resumeRepeats('r');
+          expect(p.byId('r')!.pausedUntil, isNull);
+          expect(p.byId('r')!.pauseDisplay?.derived, isTrue,
+              reason: '窗口外保留的 +3..+5 回落为可见派生跳过入口，不隐形残留');
+          await p.resumeRepeats('r');
+          expect(p.byId('r')!.skipDates, isEmpty);
+        } else {
+          // 迁移未执行兜底（_windowResidualMigrated=false）：保留旧连续残留截断。
+          expect(t.skipDates.toSet(), <String>{
+            Task.ymdKey(today),
+            Task.ymdKey(shiftDay(today, 1)),
+          }, reason: 'loadFirst=false：迁移前导入兜底仍截断旧终点后连续残留段');
+          expect(t.repeatsOn(shiftDay(today, 2)), isTrue);
+          for (var n = 3; n <= 5; n++) {
+            expect(t.repeatsOn(shiftDay(today, n)), isTrue);
+          }
         }
         expect(t.pauseDisplay, (end: shiftDay(today, 1), derived: false));
 
         final p2 = TaskProvider();
         await p2.load();
-        expect(p2.byId('r')!.skipDates.toSet(), t.skipDates.toSet());
-        expect(p2.byId('r')!.repeatsOn(shiftDay(today, 3)), isTrue);
+        if (loadFirst) {
+          expect(p2.byId('r')!.skipDates.toSet(), isEmpty,
+              reason: 'resumeRepeats 清空后重启一致');
+        } else {
+          expect(p2.byId('r')!.skipDates.toSet(), t.skipDates.toSet());
+          expect(p2.byId('r')!.repeatsOn(shiftDay(today, 3)), isTrue);
+        }
       }
     });
 

@@ -88,6 +88,15 @@ class FocusProvider extends ChangeNotifier {
   int activeAccumulatedSec = 0;
   /// 当前运行段落起点（墙钟毫秒）。暂停 / 未开始为 null。
   int? activeSegmentStartEpochMs;
+  /// P3-4（v3.3.7 补充复审 2026-12-31）：本次会话**首次开始**时刻（墙钟毫秒）。
+  /// 旧实现只有随 `resumeTimer` 重置的 [activeSegmentStartEpochMs]，导致暂停恢复后
+  /// 自然跑满会话把 `startedAt` 写成恢复时刻、丢掉暂停前专注段；本字段在
+  /// `_startCore` 写入、`resumeTimer` 不覆盖、`_persistActive` 一并落盘。
+  int? activeStartedAtEpochMs;
+  /// P3-4：本次会话已累计的暂停墙钟毫秒（恢复时结算），用于会话 `pausedSec`。
+  int activePausedMs = 0;
+  /// P3-4：当前暂停段的开始墙钟毫秒（仅暂停中非空），随 `_persistActive` 落盘。
+  int? activePauseStartEpochMs;
   /// 是否正在运行（true 时按墙钟实时累计剩余）。
   bool activeRunning = false;
   /// 启动时的预设序号（用于 UI 高亮恢复）。
@@ -262,6 +271,17 @@ class FocusProvider extends ChangeNotifier {
         activeTotalSec = m['totalSec'] as int? ?? 0;
         activeAccumulatedSec = m['accumulatedSec'] as int? ?? 0;
         activeSegmentStartEpochMs = m['segmentStartEpochMs'] as int?;
+        // P3-4（v3.3.7 补充复审）：恢复会话首次开始时刻与累计暂停毫秒；兼容旧版
+        // 存档（无 startedAtEpochMs 时按当前段落起点 − 已累计秒近似首段起点）。
+        activeStartedAtEpochMs = m['startedAtEpochMs'] as int?;
+        if (activeStartedAtEpochMs == null && activeTotalSec > 0) {
+          final seg = activeSegmentStartEpochMs ??
+              DateTime.now().millisecondsSinceEpoch;
+          activeStartedAtEpochMs = seg - activeAccumulatedSec * 1000;
+        }
+        activePausedMs =
+            ((m['pausedMs'] as num?)?.toInt() ?? 0).clamp(0, 2147483647);
+        activePauseStartEpochMs = m['pauseStartEpochMs'] as int?;
         activeRunning = m['running'] as bool? ?? false;
         activeModeIndex = m['modeIndex'] as int? ?? 0;
         activeCustomSec = m['customSec'] as int? ?? 0;
@@ -382,6 +402,9 @@ class FocusProvider extends ChangeNotifier {
         'totalSec': activeTotalSec,
         'accumulatedSec': activeAccumulatedSec,
         'segmentStartEpochMs': activeSegmentStartEpochMs,
+        'startedAtEpochMs': activeStartedAtEpochMs,
+        'pausedMs': activePausedMs,
+        'pauseStartEpochMs': activePauseStartEpochMs,
         'running': activeRunning,
         'modeIndex': activeModeIndex,
         'customSec': activeCustomSec,
@@ -496,6 +519,10 @@ class FocusProvider extends ChangeNotifier {
     activeTotalSec = totalSec;
     activeAccumulatedSec = 0;
     activeSegmentStartEpochMs = now.millisecondsSinceEpoch;
+    // P3-4：新会话首次开始时刻与暂停墙钟累计归零（番茄循环进入下一阶段也走本内核）。
+    activeStartedAtEpochMs = now.millisecondsSinceEpoch;
+    activePausedMs = 0;
+    activePauseStartEpochMs = null;
     activeRunning = true;
     activeModeIndex = modeIndex;
     activeCustomSec = customSec;
@@ -520,12 +547,16 @@ class FocusProvider extends ChangeNotifier {
   /// 暂停：把当前段落已逝时间并入累计，并取消完成通知（恢复时再挂）。
   Future<void> pauseTimer() async {
     if (!activeRunning) return;
-    final seg = activeSegmentStartEpochMs ?? DateTime.now().millisecondsSinceEpoch;
-    activeAccumulatedSec +=
-        (DateTime.now().millisecondsSinceEpoch - seg) ~/ 1000;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final seg = activeSegmentStartEpochMs ?? nowMs;
+    final deltaMs = nowMs - seg;
+    if (deltaMs > 0) {
+      activeAccumulatedSec += deltaMs ~/ 1000;
+    }
     if (activeAccumulatedSec > activeTotalSec) {
       activeAccumulatedSec = activeTotalSec;
     }
+    activePauseStartEpochMs = nowMs; // P3-4：记录本次暂停起点，恢复时结算暂停墙钟
     activeSegmentStartEpochMs = null;
     activeRunning = false;
     _tickTimer?.cancel();
@@ -536,10 +567,18 @@ class FocusProvider extends ChangeNotifier {
   }
 
   /// 从暂停恢复：以「现在」为新段落起点重新累计，并重挂完成通知。
+  /// 注意：不覆盖 `activeStartedAtEpochMs`（会话首次开始时刻），只推进当前段起点。
   Future<void> resumeTimer() async {
     if (activeRunning || !hasActive) return;
     if (remainingSec <= 0) return;
-    activeSegmentStartEpochMs = DateTime.now().millisecondsSinceEpoch;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final ps = activePauseStartEpochMs;
+    if (ps != null && nowMs > ps) {
+      activePausedMs += nowMs - ps;
+    }
+    activePauseStartEpochMs = null;
+    activeStartedAtEpochMs ??= nowMs - activeAccumulatedSec * 1000;
+    activeSegmentStartEpochMs = nowMs;
     activeRunning = true;
     _startTick();
     await _scheduleCompletion();
@@ -595,6 +634,9 @@ class FocusProvider extends ChangeNotifier {
     activeTotalSec = 0;
     activeAccumulatedSec = 0;
     activeSegmentStartEpochMs = null;
+    activeStartedAtEpochMs = null;
+    activePausedMs = 0;
+    activePauseStartEpochMs = null;
     activeRunning = false;
     activeModeIndex = 0;
     activeCustomSec = 0;
@@ -684,22 +726,34 @@ class FocusProvider extends ChangeNotifier {
     try {
     final phase = activePhase;
     final total = activeTotalSec;
-    final start = activeSegmentStartEpochMs != null
-        ? DateTime.fromMillisecondsSinceEpoch(activeSegmentStartEpochMs!)
-        : DateTime.now().subtract(Duration(seconds: total));
-    // 🟡 修复 Bug4：补录场景下，endedAt 不允许落在未来。
-    // 原写法 `ended = start + total` 在「本阶段曾暂停过」时会把 paused 之前的累计秒
-    // 也加进去（start 已是最后一段起点，total 却含已累计的暂停前时间），导致 endedAt
-    // 晚于当前时刻（落在未来）。按 endedAt 归日的统计（今日专注、日历视图）会算错天。
-    //
-    // M11（v3.0.8 审计）：endedAt 改取 `min(now, start + total)`——旧实现取 now
-    // （重开时刻）修 Bug4 的同时引入反向错误：杀后台跨天后补录会把昨日跑满的阶段
-    // 记到**今天**（昨日漏记、今日虚增，日历事件跨度从昨晚拉到今晨）。阶段真正
-    // 跑满的时刻就是 `start + total`（无暂停时精确；暂停时它偏未来，由 min 夹到
-    // now，Bug4 的防护不变）。
     final now = DateTime.now();
-    final cap = start.add(Duration(seconds: total));
+    final nowMs = now.millisecondsSinceEpoch;
+    // P3-4（v3.3.7 补充复审 2026-12-31）：旧实现两处时间轴错误——
+    // ① `start` 取 `activeSegmentStartEpochMs`（resume 时被重置为恢复时刻），丢掉暂停前
+    //    专注段，`startedAt` 晚于真实开始、跨午夜判定失真；
+    // ② `cap = 最后段起点 + 全时长 total`，而最后段起点时已累计了 `activeAccumulatedSec`
+    //    秒，真正跑满时刻应是 `最后段起点 + (total − accumulated)`。旧写法在杀后台补录时
+    //    使 `endedAt` 比真实完成时刻晚 `accumulated` 秒（跨午夜记到错误的第二天）。
+    // 现改为：起点取持久化的首次开始时刻 `activeStartedAtEpochMs`；完成上限取
+    // `min(now, 最后段起点 + (total − accumulated))`，应用内与补录都落在真实完成时刻，
+    // 且 `endedAt` 不落在未来（保留 Bug4 / M11 防护）。
+    final segStartMs = activeSegmentStartEpochMs ??
+        (nowMs - (total - activeAccumulatedSec).clamp(0, total) * 1000);
+    final firstStartMs = activeStartedAtEpochMs ??
+        (segStartMs - activeAccumulatedSec * 1000);
+    final start = DateTime.fromMillisecondsSinceEpoch(firstStartMs);
+    final remainAfterAccum =
+        (total - activeAccumulatedSec) < 0 ? 0 : (total - activeAccumulatedSec);
+    final cap = DateTime.fromMillisecondsSinceEpoch(
+        segStartMs + remainAfterAccum * 1000);
     final ended = cap.isAfter(now) ? now : cap;
+    // 累计暂停墙钟秒（含尚未结算的暂停段兜底），旧会话无暂停为 0。
+    final pausedMsTotal = activePausedMs +
+        (activePauseStartEpochMs != null && nowMs > activePauseStartEpochMs!
+            ? nowMs - activePauseStartEpochMs!
+            : 0);
+    final pausedSecRounded =
+        pausedMsTotal <= 0 ? 0 : (pausedMsTotal / 1000).round();
     // P2-4（v3.1.0 审计）：休息阶段的会话不携带任务——旧实现把 activeTaskId
     // 原样带进休息段并触发任务累计回填，25/5 循环 4 轮后任务「已专注」显示
     // 130 分钟（100 专注 + 30 休息）。运行态保留 activeTaskId（休息结束回到
@@ -714,6 +768,7 @@ class FocusProvider extends ChangeNotifier {
       completed: true,
       phase: phase,
       interruptCount: activeInterruptCount, // P0-4
+      pausedSec: pausedSecRounded,
       startedAt: start,
       endedAt: ended,
     );
@@ -878,6 +933,10 @@ class FocusProvider extends ChangeNotifier {
   /// 23:50 打开今日页显示 0 分钟，次日凭空多 20 分钟。这里按会话时间在
   /// 本地午夜的 overlaps 比例切分（与 durationSec 成比例，暂停时间不会凭空
   /// 多算），同日会话逐位等同旧行为。
+  /// P3-4（v3.3.7 补充复审）修复自然跑满会话的 `startedAt`（首次开始）与 `endedAt`
+  /// （真实跑满时刻）后，外包区间 `[startedAt, endedAt]` 不再漏掉暂停前时段或虚增
+  /// `accumulated` 秒，跨午夜比例分摊的各日之和仍等于 `durationSec`（暂停秒的
+  /// 累计量另存于 `FocusSession.pausedSec` 供时间轴核对）。
   static int _secOnDay(FocusSession s, DateTime day) {
     final d = DateTime(day.year, day.month, day.day);
     final next = DateTime(d.year, d.month, d.day + 1);

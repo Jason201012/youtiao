@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:todolist/services/app_log.dart';
+import 'package:todolist/services/app_version.dart';
 import 'package:todolist/services/local_database.dart';
 import 'package:todolist/services/attachment_service.dart';
 import 'package:todolist/services/data_health_service.dart';
@@ -98,11 +99,11 @@ class TaskProvider extends ChangeNotifier {
   /// [_kPauseWindowHoleTailHealed] 的冻结基线 / 待删键重试表（同 P3-3 机制）。
   static const String _kPauseWindowHoleTailPending =
       'pause_window_hole_tail_pending_v336';
-  /// P3-1（v3.3.6 审计）：备份恢复时识别出的「旧版暂停窗口残留」待收口记录。
-  /// 结构：`{taskId: {pu: 恢复时 pausedUntil, keys: 恢复时窗口外残留键列表}}`。
-  /// 持久化到本机 prefs（不进备份白名单），使恢复后即便因「同时恢复设置」再调一次
-  /// `load()` 也不会丢失收口机会；`pauseRepeatsUntil` 首次调整该任务窗口时按
-  /// 记录键集精确清理并消费该记录，不波及恢复后用户新加的手动跳过。
+  /// P2-1（v3.3.7 审计）：v3.3.7 曾用本键持久化「恢复待收口残留记录」并在首次调整
+  /// 暂停窗口时自动删键。复审证明该指纹与合法手动跳过完全同形（连 v3.3.7 自己产出的
+  /// 无 `appVersion` 备份也会被误删），故自本轮起废弃自动删除，改为「只提示不自动删」；
+  /// 保留常量仅用于在 `load()` / `restoreFromJson()` 主动清除设备上遗留的旧键，
+  /// 防止从 v3.3.7 升级的用户带着未消费的记录继续被误删。
   static const String _kRestoreWindowResidualPending =
       'pause_window_restore_residual_v336';
   /// U-4（v3.3.6 审计）：未过期显式暂停窗口内用户**显式撤销跳过**的日期键集合。
@@ -115,10 +116,6 @@ class TaskProvider extends ChangeNotifier {
   /// `pauseRepeatsUntil` 必须保持「同步改内存 + notify、异步落盘」契约（调用方可能
   /// 不 await 就连读 `_tasks`），故函数体内不能在改内存前 `await` prefs，改读本字段。
   bool _windowResidualMigrated = false;
-
-  /// [_kRestoreWindowResidualPending] 的实例内存镜像（同步读写，落 prefs 异步/尾部 await）。
-  Map<String, ({String pu, Set<String> keys})> _restoreWindowResidualPending =
-      <String, ({String pu, Set<String> keys})>{};
 
   /// [_kPauseExplicitUnskips] 的实例内存镜像。
   Map<String, Set<String>> _pauseExplicitUnskips = <String, Set<String>>{};
@@ -1863,6 +1860,8 @@ class TaskProvider extends ChangeNotifier {
     // 首启白屏与恢复进度层不再是一次不可中断的长任务；真正的字节级重活
     // （附件读取 / base64 / trim / indent JSON / AES）仍全部在后台 isolate。
     await Future<void>.delayed(Duration.zero);
+    // U-1（v3.3.7 审计）：确保快照 payload 写入准确的 `appVersion`（自动快照与恢复前快照同源）。
+    await AppVersion.resolve();
     final base = backupData(includeTrash: true);
     // N5（v3.0.9 审计）：消费模板收集失败信号——旧实现 exportAllForBackup
     // 吞错返回空列表：快照里 user_templates 恒空且用户不知情（换机后才发觉
@@ -2958,6 +2957,8 @@ class TaskProvider extends ChangeNotifier {
 
   /// 启动时调用：从本地读取任务列表与开关设置；首次启动则保留 7 条 mock 并落盘。
   Future<void> load() async {
+    // U-1（v3.3.7 审计）：预热版本号缓存，供同步 `backupData()` 写入 `appVersion`。
+    unawaited(AppVersion.resolve());
     final prefs = await SharedPreferences.getInstance();
     // P1-1（v3.1.3 审计）：偏好读取必须先于任何清理 / 自愈 / 落盘。
     // `_settingsLoaded` 门闩只在「已进入 load 但尚未读完设置」的窗口内为 false，
@@ -3189,10 +3190,8 @@ class TaskProvider extends ChangeNotifier {
     }
     _windowResidualMigrated = residualMarked;
 
-    // P3-1 / U-4（v3.3.6 审计）：从本机 prefs 同步恢复收口记录与窗口内显式撤销集合，
-    // 并剪除已失效条目（任务已删除、窗口已变更、键已不再处于跳过/空洞状态等）。
-    // 注意：恢复后 `load()`（backup_sheet「同时恢复设置」路径）**不得**清空刚恢复的
-    // 收口记录，只按当前任务态剪枝，保证恢复后的第一次缩/延窗口仍能收口旧残留。
+    // U-4（v3.3.6 审计）/ P2-1（v3.3.7 审计）：从本机 prefs 同步窗口内显式撤销集合
+    // 并剪除已失效条目；v3.3.7 的恢复自动收口记录不再读取，遗留键在此一并清除。
     await _reloadWindowAuxStateFromPrefs(prefs);
     // P1-1 / P1-2 / P1-3（v3.1.3 审计）：偏好已在 load() 开头由 [_loadSettings]
     // 读取完毕（含 DB 读取失败的安全模式路径），此处不再重复读，也不允许
@@ -4743,15 +4742,21 @@ class TaskProvider extends ChangeNotifier {
   ///
   /// v3.3.5 的 P3-2 缺陷会把存量残留 `pausedUntil=+2 / skip=+0..+5` 缩短到 +1 后
   /// 留下 `pausedUntil=+1 / skip=+0,+1,+3,+4,+5`（PROBE-F1）：`windowEnd` 之后
-  /// 第 1 个循环日（+2）未跳过（空洞），但紧接着从第 2 个循环日起有长度 ≥ 2 的
-  /// 连续被跳过循环日段（+3..+5）。
+  /// 第 1 个循环日（+2）未跳过（空洞），但紧接着从第 2 个循环日起有长度 ≥ 3 的
+  /// 连续被跳过循环日段（如 +3..+5）。
   ///
   /// 判据（严格三条件，且只在一次性迁移里跑）：
-  /// 1. `[today, windowEnd]` 窗口内至少有 1 个被跳过的循环日（确属活跃暂停窗口）；
+  /// 1. `[today, windowEnd]` 窗口内被跳过的循环日数 **≥ 2**（确属持续多日的活跃暂停窗口）；
   /// 2. `windowEnd` 之后第 1 个循环日**不在** `skipDates`（空洞打断普通连续段指纹）；
-  /// 3. 紧随其后从第 2 个循环日开始的连续被跳过循环日段长度 **≥ 2**（正常用户在
-  ///    窗口后手动跳过通常是孤立单日或从第 1 个循环日起连续，而非「第 1 个不跳、
-  ///    第 2 个起连跳多天」）。
+  /// 3. 紧随其后从第 2 个循环日开始的连续被跳过循环日段长度 **≥ 3**；
+  ///
+  /// U-2（v3.3.7 审计）：旧阈值为「窗口内 ≥1 且尾巴 ≥2」，会把「暂停到明天
+  /// （`+0,+1`）+ 手动跳过后天、大后天（`+3,+4`，中间 `+2` 不跳）」误判为残留删键。
+  /// 收紧为「窗口内 ≥2 且尾巴 ≥3」后，该典型合法连跳形态（v3.3.7 报告 U-2 反例）
+  /// 不再被触碰，同时真实 v3.3.5 断裂残留（如 `pausedUntil=+1 / skip=+0,+1,+3..+5`）
+  /// 仍命中迁移。启发式对「连跳 ≥3 天且恰好留 1 天空洞」的极端手动组合仍存在一次性
+  /// 取舍边界，已在此披露；迁移只跑一次（由 `_kPauseWindowHoleTailHealed` 门控），
+  /// 重试走冻结基线保护（P3-3），不在运行期或恢复路径重复执行。
   static Set<String> _holeTailWindowResidualKeys(
     Task ruleSource,
     DateTime windowEnd,
@@ -4761,14 +4766,13 @@ class TaskProvider extends ChangeNotifier {
     if (present.isEmpty) return const <String>{};
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    var windowHasSkip = false;
+    var windowSkipCount = 0;
     for (var d = today; !d.isAfter(windowEnd); d = addCalendarDays(d, 1)) {
       if (ruleSource.occursOnIgnoringSkip(d) && present.contains(_ymd(d))) {
-        windowHasSkip = true;
-        break;
+        windowSkipCount++;
       }
     }
-    if (!windowHasSkip) return const <String>{};
+    if (windowSkipCount < 2) return const <String>{};
 
     final limit = addCalendarDays(windowEnd, 366 * 3);
     DateTime? firstAfter;
@@ -4792,7 +4796,7 @@ class TaskProvider extends ChangeNotifier {
       if (!present.contains(k)) break;
       tail.add(k);
     }
-    return tail.length >= 2 ? tail : const <String>{};
+    return tail.length >= 3 ? tail : const <String>{};
   }
 
   /// 未过期显式暂停窗口的有效终点（`min(pausedUntil, repeatUntil)`），非有效显式窗口
@@ -4937,52 +4941,24 @@ class TaskProvider extends ChangeNotifier {
     return changed;
   }
 
-  // ── P3-1 / U-4（v3.3.6 审计）：恢复收口记录与窗口内显式撤销集合的持久化 ──
+  // ── U-4（v3.3.6 审计）窗口内显式撤销集合持久化 / P2-1（v3.3.7 审计）恢复提示计数 ──
 
-  Map<String, ({String pu, Set<String> keys})>
-      _computeRestoreWindowResidualCandidates() {
+  /// P2-1（v3.3.7 审计）：统计备份任务中「未过期显式窗口外带紧邻连续跳过段或空洞尾巴」
+  /// 的任务条数，仅供恢复结果提示使用——**绝不**据此自动删键。
+  static int _countSuspectedWindowResidualTasks(Iterable<Task> tasks) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
-    final out = <String, ({String pu, Set<String> keys})>{};
-    for (final t in _tasks) {
+    var count = 0;
+    for (final t in tasks) {
       final we = _windowEndForExplicitPause(t, today);
       if (we == null) continue;
-      final keys = <String>{
-        ..._trailingWindowResidualKeys(t, we, t.skipDates),
-        ..._holeTailWindowResidualKeys(t, we, t.skipDates),
-      };
-      if (keys.isNotEmpty) {
-        out[t.id] = (pu: t.pausedUntil!, keys: keys);
-      }
+      final hasTrailing =
+          _trailingWindowResidualKeys(t, we, t.skipDates).isNotEmpty;
+      final hasHoleTail =
+          _holeTailWindowResidualKeys(t, we, t.skipDates).isNotEmpty;
+      if (hasTrailing || hasHoleTail) count++;
     }
-    return out;
-  }
-
-  /// 按当前 `_tasks` 剪枝恢复收口记录：任务仍在、显式 `pausedUntil` 未变，且记录的
-  /// 残留键仍在 `skipDates` 中并位于有效窗口终点之后。返回剪枝后的新 Map。
-  Map<String, ({String pu, Set<String> keys})>
-      _pruneRestoreWindowResidualCandidates() {
-    final byId = <String, Task>{for (final t in _tasks) t.id: t};
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final out = <String, ({String pu, Set<String> keys})>{};
-    for (final e in _restoreWindowResidualPending.entries) {
-      final t = byId[e.key];
-      if (t == null || t.pausedUntil == null || t.pausedUntil != e.value.pu) {
-        continue;
-      }
-      final we = _windowEndForExplicitPause(t, today);
-      if (we == null) continue;
-      final kept = e.value.keys.where((k) {
-        if (!t.skipDates.contains(k)) return false;
-        final d = _parseYmdSafe(k);
-        return d != null && d.isAfter(we);
-      }).toSet();
-      if (kept.isNotEmpty) {
-        out[e.key] = (pu: e.value.pu, keys: kept);
-      }
-    }
-    return out;
+    return count;
   }
 
   Map<String, Set<String>> _prunePauseExplicitUnskipsMap() {
@@ -5011,32 +4987,6 @@ class TaskProvider extends ChangeNotifier {
     return out;
   }
 
-  Future<void> _saveRestoreWindowResidualPending(
-      SharedPreferences prefs) async {
-    try {
-      final pruned = _pruneRestoreWindowResidualCandidates();
-      _restoreWindowResidualPending = pruned;
-      if (pruned.isEmpty) {
-        if (prefs.containsKey(_kRestoreWindowResidualPending)) {
-          await prefs.remove(_kRestoreWindowResidualPending);
-        }
-      } else {
-        await prefs.setString(
-          _kRestoreWindowResidualPending,
-          jsonEncode({
-            for (final e in pruned.entries)
-              e.key: <String, dynamic>{
-                'pu': e.value.pu,
-                'keys': e.value.keys.toList()..sort(),
-              },
-          }),
-        );
-      }
-    } catch (e) {
-      AppLog.d('[TaskProvider] 写入恢复窗口残留收口记录失败：$e');
-    }
-  }
-
   Future<void> _savePauseExplicitUnskips(SharedPreferences prefs) async {
     try {
       final pruned = _prunePauseExplicitUnskipsMap();
@@ -5059,27 +5009,15 @@ class TaskProvider extends ChangeNotifier {
     }
   }
 
-  /// `load()` 内调用：从 prefs 读入两份辅助状态并按当前任务态剪枝，若与持久化原文
-  /// 不同则回写剪枝结果（不触发任务表写入）。
+  /// `load()` 内调用：从 prefs 读入窗口内显式撤销集合并按当前任务态剪枝，若与持久化
+  /// 原文不同则回写剪枝结果（不触发任务表写入）；同时清除 v3.3.7 遗留的恢复自动收口键。
   Future<void> _reloadWindowAuxStateFromPrefs(
       SharedPreferences prefs) async {
     try {
-      final rawR = prefs.getString(_kRestoreWindowResidualPending);
-      final parsedR = <String, ({String pu, Set<String> keys})>{};
-      if (rawR != null && rawR.isNotEmpty) {
-        final decoded = jsonDecode(rawR);
-        if (decoded is Map) {
-          decoded.forEach((k, v) {
-            if (k is String && v is Map && v['pu'] is String && v['keys'] is List) {
-              parsedR[k] = (
-                pu: v['pu'] as String,
-                keys: (v['keys'] as List).whereType<String>().toSet(),
-              );
-            }
-          });
-        }
+      // P2-1（v3.3.7 审计）：v3.3.7 遗留的待自动收口记录不再恢复、不再生效，直接清除。
+      if (prefs.containsKey(_kRestoreWindowResidualPending)) {
+        await prefs.remove(_kRestoreWindowResidualPending);
       }
-      _restoreWindowResidualPending = parsedR;
 
       final rawU = prefs.getString(_kPauseExplicitUnskips);
       final parsedU = <String, Set<String>>{};
@@ -5095,13 +5033,28 @@ class TaskProvider extends ChangeNotifier {
       }
       _pauseExplicitUnskips = parsedU;
 
-      await _saveRestoreWindowResidualPending(prefs);
       await _savePauseExplicitUnskips(prefs);
     } catch (e) {
       AppLog.d('[TaskProvider] 读取窗口辅助状态失败（忽略）：$e');
-      _restoreWindowResidualPending = <String, ({String pu, Set<String> keys})>{};
       _pauseExplicitUnskips = <String, Set<String>>{};
     }
+  }
+
+  /// P3-1（v3.3.7 审计）：读取任务当前窗口内显式撤销集合的快照（无记录返回空集），
+  /// 供「暂停 / 取消暂停 / 恢复循环」的撤销闭包在操作前留底。
+  Set<String> pauseExplicitUnskipsSnapshotFor(String taskId) =>
+      Set<String>.from(_pauseExplicitUnskips[taskId] ?? const <String>{});
+
+  /// P3-1（v3.3.7 审计）：撤销「取消暂停 / 暂停 / 恢复循环」时，把操作前的窗口内
+  /// 显式撤销集合并回内存并落盘 prefs。调用前须先恢复 Task 快照（本方法按恢复后的
+  /// `pausedUntil` / `skipDates` 做剪枝，避免把已不合法的键写回）。
+  Future<void> restorePauseExplicitUnskipsSnapshot(
+      String taskId, Set<String> snapshot) async {
+    _pauseExplicitUnskips.remove(taskId);
+    if (snapshot.isNotEmpty) {
+      _pauseExplicitUnskips[taskId] = Set<String>.from(snapshot);
+    }
+    await _savePauseExplicitUnskips(await SharedPreferences.getInstance());
   }
 
   /// U-4（v3.3.6 审计）：同步记录窗口内显式撤销日（不改 prefs，由调用方异步尾部落盘）。
@@ -5578,14 +5531,11 @@ class TaskProvider extends ChangeNotifier {
     // 做完了，从明天起暂停」。有效窗口从明天起算。
     final todayDone = src.isDoneOn(today);
 
-    // P3-1（v3.3.6 审计）：备份恢复登记的「待收口残留键」——仅当显式 `pausedUntil`
-    // 仍等于恢复时的值时有效；只删登记时冻结的键集，不波及恢复后新增的手动跳过。
-    final restoreEntry = _restoreWindowResidualPending[taskId];
-    final restorePendingKeys = (restoreEntry != null &&
-            src.pausedUntil != null &&
-            restoreEntry.pu == src.pausedUntil)
-        ? restoreEntry.keys
-        : null;
+    // P2-1（v3.3.7 审计）：v3.3.7 的「恢复待收口残留键自动删除」已废止——备份里
+    // 窗口外的跳过键既可能是 ≤v3.3.5 旧残留，也可能是用户手动跳过（两者 JSON 完全
+    // 同形，无 appVersion 的老备份无法区分）。现一律视为用户数据保留，恢复时只在
+    // 结果摘要提示（与 v3.3.6 基线口径一致）；如用户确认非手动跳过，可在详情页
+    // 点「恢复」（多余窗口外键回落为可见派生态后可再次恢复）或逐日撤销跳过清理。
 
     // 1) P3-2（v3.3.3 审计）：重设（缩短）显式暂停窗口时，清掉「旧显式窗口内、
     //    新窗口外」(untilD, oldExplicitEnd] 的循环日跳过键并作废对应撤销凭据。
@@ -5651,21 +5601,6 @@ class TaskProvider extends ChangeNotifier {
     //    原样残留，详情页同屏出现「今天已完成」与「已跳过至今天，点按恢复」。
     if (todayDone && set.remove(todayKey)) {
       _dropSkipUndoFor(taskId, today);
-    }
-
-    // P3-1（v3.3.6 审计）：恢复旧备份中的存量残留（含带空洞断裂尾巴）后，首次重设
-    // 窗口（缩短或延长）时，把恢复时冻结的、落在新窗口终点 `untilD` 之外的残留键
-    // 一并截断并作废撤销凭据。覆盖 App 真实链路（先 `load()` 置 `_windowResidualMigrated`
-    // =true → `restoreFromJson` → 缩短/延长，甚至恢复后再 `load()` 一次）——旧实现
-    // 只凭实例标志 `!_windowResidualMigrated` 门控，生产恒走不到（PROBE-F3b/F3c）。
-    if (restorePendingKeys != null) {
-      for (final k in restorePendingKeys) {
-        final kd = _parseYmdSafe(k);
-        if (kd == null || !kd.isAfter(untilD)) continue;
-        if (set.remove(k)) {
-          _skippedCompletionUndo.remove('$taskId|$k');
-        }
-      }
     }
 
     // P3-1（v3.3.4 审计）：「延长显式暂停窗口吸收残留」。
@@ -5749,12 +5684,11 @@ class TaskProvider extends ChangeNotifier {
       skipDates: Task.pruneHistory(skip2, now) ?? skip2,
       pausedUntil: nextPausedUntil, // P1-4：显式暂停窗口（展示 + 判定真源）
     );
-    // 一次性消费恢复收口记录（同步内存镜像先更新，prefs 在下方 notify 后异步写）：
-    // 后续用户再调窗口，窗口外日期一律按普通手动跳过对待，不再代管清理。
-    final consumedRestorePending =
-        restoreEntry != null && _restoreWindowResidualPending.remove(taskId) != null;
     // U-4（v3.3.6 审计）：本次显式重设写回的窗口键视为用户重新明确要暂停的日期，
     // 对应显式撤销记录失效；窗口被取消（nextPausedUntil == null）则清空整任务记录。
+    // （P3-1（v3.3.7 审计）：若调用方随后挂撤销横幅，已通过
+    // pauseExplicitUnskipsSnapshotFor / restorePauseExplicitUnskipsSnapshot
+    // 在撤销时写回本处移除的记录。）
     final unskipCleared = nextPausedUntil == null
         ? _pauseExplicitUnskips.remove(taskId) != null
         : _forgetExplicitUnskips(taskId, windowWrittenKeys);
@@ -5764,12 +5698,9 @@ class TaskProvider extends ChangeNotifier {
       _scheduleRemindersFor(_tasks[i]);
     }
     notifyListeners();
-    final prefs = await SharedPreferences.getInstance();
-    if (consumedRestorePending) {
-      await _saveRestoreWindowResidualPending(prefs);
-    }
     if (unskipCleared) {
-      await _savePauseExplicitUnskips(prefs);
+      await _savePauseExplicitUnskips(
+          await SharedPreferences.getInstance());
     }
     final saved = await _persist();
     // keepWindow == false 但落盘了清理（如 P3-4 清掉今日残留 / 取消暂停）时，until 仍返回
@@ -5818,10 +5749,9 @@ class TaskProvider extends ChangeNotifier {
         _scheduleRemindersFor(_tasks[i]);
       }
       notifyListeners();
-      // P3-1 / U-4（v3.3.6 审计）：显式窗口已清除，同步剪除该任务的恢复收口记录与
-      // 窗口内显式撤销记录（prune 助手按 pausedUntil == null 自动剔除）。
+      // U-4（v3.3.6 审计）：显式窗口已清除，同步剪除该任务的窗口内显式撤销记录
+      // （prune 助手按 pausedUntil == null 自动剔除）。
       final prefs = await SharedPreferences.getInstance();
-      await _saveRestoreWindowResidualPending(prefs);
       await _savePauseExplicitUnskips(prefs);
       return _persist();
     }
@@ -5843,7 +5773,6 @@ class TaskProvider extends ChangeNotifier {
     }
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
-    await _saveRestoreWindowResidualPending(prefs);
     await _savePauseExplicitUnskips(prefs);
     return _persist();
   }
@@ -5916,6 +5845,13 @@ class TaskProvider extends ChangeNotifier {
     _tasks[i] = ended;
     _cancelRemindersFor(_tasks[i].id);
     notifyListeners();
+    // P3-2（v3.3.7 审计）：`endRepeat` 清了 `pausedUntil` 并结束循环后，窗口辅助状态
+    // 必须当次剪枝落 prefs，不再滞留陈旧记录等下次 `load()` 才清。
+    final auxPrefs = await SharedPreferences.getInstance();
+    if (auxPrefs.containsKey(_kRestoreWindowResidualPending)) {
+      await auxPrefs.remove(_kRestoreWindowResidualPending);
+    }
+    await _savePauseExplicitUnskips(auxPrefs);
     return _persist();
   }
 
@@ -6762,7 +6698,10 @@ class TaskProvider extends ChangeNotifier {
     }
     _tasks[i] = next;
     // U-4（v3.3.6 审计）：按更新后的窗口元数据剪除失效的显式撤销记录（如暂停窗口
-    // 被取消、缩窗越过该日、非循环日等），并在有变化时持久化。
+    // 被取消、缩窗越过该日、非循环日等），并在有变化时持久化（`updateTask` 随后会
+    // `await _flushExplicitUnskipsIfDirty()` 确保当次落盘；P3-2（v3.3.7 审计）复核）。
+    // 恢复自动收口键（`_kRestoreWindowResidualPending`）自 P2-1（v3.3.7 审计）起已废弃，
+    // 在 `load()` / `restoreFromJson()` 入口统一清除，此处无需再维护。
     final prunedUnskips = _prunePauseExplicitUnskipsMap();
     var unskipMapChanged = prunedUnskips.length != _pauseExplicitUnskips.length;
     if (!unskipMapChanged) {
@@ -7411,16 +7350,22 @@ class TaskProvider extends ChangeNotifier {
 
   /// 完整备份数据（任务 + 偏好 + 可选回收站），用于「备份与恢复」导出。
   /// [includeTrash] 为 true 时一并将回收站任务写入备份。
-  Map<String, dynamic> backupData({bool includeTrash = true}) => {
-        'version': 3,
-        'app': '有条',
-        'tasks': _tasks.map((t) => t.toJson()).toList(),
-        'trash': includeTrash
-            ? _trash.map((t) => t.toJson()).toList()
-            : <Map<String, dynamic>>[],
-        'notifications_enabled': _notificationsEnabled,
-        'sound_enabled': _soundEnabled,
-      };
+  Map<String, dynamic> backupData({bool includeTrash = true}) {
+    final ver = AppVersion.current;
+    return {
+      'version': 3,
+      'app': '有条',
+      // U-1（v3.3.7 审计）：写入当前应用版本（PackageInfo / pubspec asset 单一真源），
+      // 激活 backup_summary 的「应用版本：X」行；纯本地字段，不联网。
+      if (ver.isNotEmpty) 'appVersion': ver,
+      'tasks': _tasks.map((t) => t.toJson()).toList(),
+      'trash': includeTrash
+          ? _trash.map((t) => t.toJson()).toList()
+          : <Map<String, dynamic>>[],
+      'notifications_enabled': _notificationsEnabled,
+      'sound_enabled': _soundEnabled,
+    };
+  }
 
   /// 备份 JSON 字符串（带缩进，便于人工查看与分段恢复）。
   String backupJson([bool includeTrash = true]) =>
@@ -7546,23 +7491,24 @@ class TaskProvider extends ChangeNotifier {
     if (_notificationsEnabled && rescheduleReminders) _rescheduleAllActive();
     _recomputeIdSeq();
 
-    // P3-1（v3.3.6 审计）：备份恢复保持任务字段**逐字段保真**（不在这里直接删残留键），
-    // 但把恢复内容中「未过期显式窗口 + 窗口外连续残留 / 带空洞尾巴」的任务登记到
-    // 「恢复待收口记录」并持久化到 prefs。这样无论是新实例直接 `restoreFromJson`，
-    // 还是 App 真实链路（先 `load()` 置 `_windowResidualMigrated=true` → `restoreFromJson`，
-    // 甚至「同时恢复设置」随后再 `load()` 一次），用户在 `pauseRepeatsUntil` 首次缩短/
-    // 延长窗口时都能精确截断这批登记残留，不再重现「+2 出现、+3..+5 消失」断裂空洞
-    // （PROBE-F3b/F3c），也不会误删恢复后用户新加的手动跳过。
-    _restoreWindowResidualPending = _computeRestoreWindowResidualCandidates();
+    // P2-1（v3.3.7 审计）：备份恢复保持任务字段逐字段保真，且**不再**登记「首次调整
+    // 窗口时自动删除窗口外键」的待收口记录——复审 PROBE-1/2/3 实证连 v3.3.7 自己产出的
+    // 健康备份（含手动连跳 / 空洞尾巴形态）都会被该指纹误判并静默删键。现改为「只提示
+    // 不自动删」：统计疑似条数写进返回统计交 UI 告知用户，窗口外跳过一律按用户数据保留。
+    final suspectedResidualTasks = _countSuspectedWindowResidualTasks(parsed);
     // U-4（v3.3.6 审计）：整库覆盖恢复使会话前窗口内显式撤销来源失效，按与
     // `_skippedCompletionUndo.clear()` 同口径清空，避免旧库撤销空洞污染新恢复任务。
     _pauseExplicitUnskips = <String, Set<String>>{};
     // U-2（v3.3.6 审计）：同步持久化的迁移标记到实例镜像，消除「未 load 新实例默认
     // false ≠ 本机已迁移完成 true」的状态漂移。
+    await AppVersion.resolve();
     final restorePrefs = await SharedPreferences.getInstance();
     _windowResidualMigrated =
         restorePrefs.getBool(_kPauseWindowResidualHealed) ?? false;
-    await _saveRestoreWindowResidualPending(restorePrefs);
+    // 清除 v3.3.7 遗留的自动收口记录（若存在），确保本次恢复不受旧记录影响。
+    if (restorePrefs.containsKey(_kRestoreWindowResidualPending)) {
+      await restorePrefs.remove(_kRestoreWindowResidualPending);
+    }
     await _savePauseExplicitUnskips(restorePrefs);
 
     notifyListeners();
@@ -7580,6 +7526,8 @@ class TaskProvider extends ChangeNotifier {
     // 无该段 / 老备份，调用方不提示）。
     blobStats.templatesRestored = tplRestored;
     blobStats.templatesTotal = tplTotal;
+    // P2-1（v3.3.7 审计）：透出疑似旧版暂停窗口外残留条数（仅提示，不自动删）。
+    blobStats.suspectedPauseResidualTasks = suspectedResidualTasks;
     // F-11：覆盖恢复后回收本机旧附件。
     // 备份只带回「备份内存在的」附件字节，本机原有、备份中并不存在的任务附件目录
     // 会就此变成孤儿并持续占用私有空间（换机 / 用旧备份覆盖时尤其明显）。

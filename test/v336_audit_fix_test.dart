@@ -173,42 +173,7 @@ void main() {
         ),
       );
 
-  /// 日期无关的 DatePicker 点选助手：初始显示月 = `initialDate`（now + 1 天）所在月，
-  /// 支持向前（target 在过去月份，如月末选今天）和向后翻页。
-  Future<void> pickDateInOpenDialog(
-      WidgetTester tester, DateTime target) async {
-    final now = DateTime.now();
-    final init = addCalendarDays(now, 1);
-    final firstOfDisplayed = DateTime(init.year, init.month, 1);
-    final monthsAhead = (target.year - firstOfDisplayed.year) * 12 +
-        (target.month - firstOfDisplayed.month);
-    final icon = monthsAhead >= 0
-        ? Icons.chevron_right
-        : Icons.chevron_left;
-    for (var i = 0; i < monthsAhead.abs(); i++) {
-      final btn = find.descendant(
-        of: find.byType(DatePickerDialog),
-        matching: find.byIcon(icon),
-      );
-      expect(btn, findsOneWidget);
-      await tester.tap(btn);
-      await tester.pumpAndSettle();
-    }
-    final dayCell = find.descendant(
-      of: find.byType(DatePickerDialog),
-      matching: find.text('${target.day}'),
-    );
-    expect(dayCell, findsWidgets);
-    await tester.tap(dayCell.first);
-    await tester.pump();
-    await tester.tap(find
-        .descendant(
-          of: find.byType(DatePickerDialog),
-          matching: find.byType(TextButton),
-        )
-        .last);
-    await tester.pumpAndSettle();
-  }
+  // pickDateInOpenDialog 统一使用 test_helpers.dart 公共实现（P2-1 v3.3.7 补充复审）。
 
   // ── P3-3 迁移落库失败后的安全重试 ─────────────────────────────────
   group('P3-3 迁移落库失败冻结基线重试（PROBE-F2）', () {
@@ -399,9 +364,13 @@ void main() {
     });
   });
 
-  // ── P3-1 / U-2 备份恢复真实链路收口与镜像一致 ──────────────────────────
-  group('P3-1 与 U-2 备份恢复残留收口及实例镜像一致', () {
-    test('PROBE-F3b 真实链路：先 load() 置迁移标记 → restoreFromJson 旧备份 → 缩短 +2→+1 无空洞', () async {
+  // ── P2-1（v3.3.7 审计）备份恢复只提示不自动删与实例镜像一致 ─────────────
+  group('P2-1（v3.3.7 审计）备份恢复窗口外跳过保留及实例镜像一致', () {
+    // P2-1（v3.3.7 审计）口径修正：本组前 3 条原断言「恢复后登记待收口键并在缩短/延长时
+    // 自动删除 +3..+5」。v3.3.7 报告 P2-1 证明该指纹与合法手动跳过完全同形，会静默删掉
+    // 健康备份的手动跳过；故改为报告推荐的「只提示不自动删」，与 v3.3.6 基线
+    // V336-CMP-1/2 及生产「load() 后不再按指纹删窗口外键」口径完全一致。
+    test('PROBE-F3b（口径更新）真实链路：先 load() → restoreFromJson 连续跳过备份 → 缩短 +2→+1 不自动删窗口外键，恢复循环可一键清净', () async {
       final today = dayOf(DateTime.now());
       await resetPrefs(migrated: true);
       final legacy = mk('r',
@@ -417,26 +386,32 @@ void main() {
       expect(sp.getBool(migrationKey), isTrue);
 
       await p.restoreFromJson(backupOf([legacy]), rescheduleReminders: false);
-      // 恢复本身保持保真，不偷偷删备份内的 skipDates。
-      expect(p.byId('r')!.skipDates, hasLength(6));
-      expect(sp.getString(restorePendingKey), isNotNull,
-          reason: 'P3-1：恢复时识别到旧窗口残留，持久化待收口记录供后续窗口调整消费');
+      expect(p.byId('r')!.skipDates, hasLength(6),
+          reason: '恢复本身保持保真，不偷偷删备份内的 skipDates');
+      expect(sp.getString(restorePendingKey), isNull,
+          reason: 'P2-1（v3.3.7 审计）：不再写入「恢复后自动删窗口外键」的待收口记录');
 
       await p.pauseRepeatsUntil('r', shiftDay(today, 1));
-      final t = p.byId('r')!;
+      var t = p.byId('r')!;
       expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 1)));
-      expect(t.skipDates.toSet(), <String>{
-        Task.ymdKey(today),
-        Task.ymdKey(shiftDay(today, 1)),
-      }, reason: '缩短 +2→+1 后 +2 不留空洞、+3..+5 不静默消失（修前 F3b 重现 [true,false,false,false]）');
-      for (var n = 2; n <= 5; n++) {
-        expect(t.repeatsOn(shiftDay(today, n)), isTrue);
+      expect(t.repeatsOn(shiftDay(today, 2)), isTrue,
+          reason: '旧显式窗口内、新窗口外的 +2 被正常清理');
+      for (var n = 3; n <= 5; n++) {
+        expect(t.repeatsOn(shiftDay(today, n)), isFalse,
+            reason: '+$n 在窗口外，可能是用户手动跳过，缩短窗口不得静默删除');
       }
-      expect(sp.getString(restorePendingKey), isNull,
-          reason: '首次窗口收口后记录被一次性消费，不长期代管窗口外手动跳过');
+      // 用户看到恢复结果提示后，若确认非手动跳过：resumeRepeats 先清当前显式窗口，
+      // 窗口外键回落为可见派生跳过入口（derived: true），再次恢复即全部清净。
+      expect(await p.resumeRepeats('r'), isTrue);
+      t = p.byId('r')!;
+      expect(t.pausedUntil, isNull);
+      expect(t.pauseDisplay?.derived, isTrue,
+          reason: '保留的窗口外跳过回落为可见「已跳过至…点按恢复」入口，不隐形');
+      expect(await p.resumeRepeats('r'), isTrue);
+      expect(p.byId('r')!.skipDates, isEmpty);
     });
 
-    test('PROBE-F3c 真实链路延长 +2→+3 吸收 +4/+5；恢复后新增手动跳过保留；消费后不再越界', () async {
+    test('PROBE-F3c（口径更新）真实链路延长 +2→+3 不吞窗口外键；恢复后新增手动跳过同样保留', () async {
       final today = dayOf(DateTime.now());
       await resetPrefs(migrated: true);
       final legacy = mk('r',
@@ -449,30 +424,26 @@ void main() {
       await p.load();
       await p.restoreFromJson(backupOf([legacy]), rescheduleReminders: false);
 
-      // 恢复后用户又手动跳过窗口/残留段之外的 +8（不在恢复时登记的残留键集里）。
       await p.skipOccurrence('r', day: shiftDay(today, 8));
       await p.pauseRepeatsUntil('r', shiftDay(today, 3)); // 延长 +2 → +3
       var t = p.byId('r')!;
       expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 3)));
-      expect(t.repeatsOn(shiftDay(today, 4)), isTrue,
-          reason: '延长到 +3 后 +4 旧残留被截断、恢复出现（修前 F3c 延长不吸收）');
-      expect(t.repeatsOn(shiftDay(today, 5)), isTrue,
-          reason: '延长到 +3 后 +5 旧残留被截断、恢复出现');
       expect(t.repeatsOn(shiftDay(today, 3)), isFalse, reason: '+3 在新窗口内仍跳过');
+      expect(t.repeatsOn(shiftDay(today, 4)), isFalse,
+          reason: '+4 在新窗口外，延长窗口不得静默删除（对齐 v3.3.6 V336-CMP-2）');
+      expect(t.repeatsOn(shiftDay(today, 5)), isFalse);
       expect(t.repeatsOn(shiftDay(today, 8)), isFalse,
-          reason: '恢复后用户新加的手动跳过 +8 不得被连带清理');
+          reason: '恢复后用户新加的手动跳过 +8 同样保留');
 
-      // 一次性记录已消费：用户随后手动跳过 +4/+5 再延长 +3→+4，+5 必须保留（不再按延长吸收吞掉）。
-      await p.skipOccurrence('r', day: shiftDay(today, 4));
       await p.skipOccurrence('r', day: shiftDay(today, 5));
       await p.pauseRepeatsUntil('r', shiftDay(today, 4));
       t = p.byId('r')!;
       expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 4)));
       expect(t.repeatsOn(shiftDay(today, 5)), isFalse,
-          reason: '一次性消费完成后，恢复任务后续操作与普通迁移后任务同口径，不再误删 +5');
+          reason: '后续延长也不误删窗口外跳过 +5');
     });
 
-    test('「同时恢复设置」恢复后再调一次 load()，恢复待收口记录仍保留且缩短生效', () async {
+    test('「同时恢复设置」恢复后再调一次 load()：prefs 旧自动收口残留被清除且窗口外跳过保留', () async {
       final today = dayOf(DateTime.now());
       await resetPrefs(migrated: true);
       final legacy = mk('r',
@@ -485,19 +456,22 @@ void main() {
       await p.load();
       await p.restoreFromJson(backupOf([legacy]), rescheduleReminders: false);
 
-      // 复刻 backup_sheet.dart「同时恢复设置」分支：applyAppPrefs 后再次 provider.load()。
-      await p.load();
-
+      // 模拟从 v3.3.7 升级的设备 prefs 中残留了未消费的自动收口记录。
       final sp = await SharedPreferences.getInstance();
-      expect(sp.getString(restorePendingKey), isNotNull,
-          reason: 'P3-1：恢复后的第二次 load() 不得抹掉尚未消费的恢复收口机会');
+      await sp.setString(restorePendingKey, '{"r":{"pu":"x","keys":["y"]}}');
+
+      // 复刻 backup_sheet.dart「同时恢复设置」分支：再次 provider.load()。
+      await p.load();
+      expect(sp.getString(restorePendingKey), isNull,
+          reason: 'P2-1（v3.3.7 审计）：load() 必须清除 v3.3.7 遗留的自动收口记录，防升级后误删');
 
       await p.pauseRepeatsUntil('r', shiftDay(today, 1));
       final t = p.byId('r')!;
       expect(t.pausedUntil, Task.ymdKey(shiftDay(today, 1)));
-      for (var n = 2; n <= 5; n++) {
-        expect(t.repeatsOn(shiftDay(today, n)), isTrue,
-            reason: '经二次 load() 后缩短窗口同样无空洞（+$n 正常出现）');
+      expect(t.repeatsOn(shiftDay(today, 2)), isTrue);
+      for (var n = 3; n <= 5; n++) {
+        expect(t.repeatsOn(shiftDay(today, n)), isFalse,
+            reason: '经二次 load() 后窗口外跳过 +$n 仍保留，不被旧启发式误删');
       }
     });
 

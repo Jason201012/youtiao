@@ -664,23 +664,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(DatePickerDialog), findsOneWidget);
 
-      final dayCell = find.descendant(
-          of: find.byType(DatePickerDialog), matching: find.text('${today.day}'));
-      expect(dayCell, findsWidgets);
-      await tester.tap(dayCell.first);
-      await tester.pump();
-      // Material 3 日期选择器点选日期后需再点「确定」按钮才返回所选日期。
-      await tester.tap(find
-          .descendant(
-              of: find.byType(DatePickerDialog), matching: find.byType(TextButton))
-          .last);
-      await tester.pumpAndSettle();
+      // P2-1（v3.3.7 补充复审）：选择器 initialDate 是「明天」，月末默认打开下个月，
+      // 不能直接用 `find.text('${today.day}')` 点当月页（会选中下月同日或抛 No element）。
+      await pickDateInOpenDialog(tester, today);
 
       expect(tester.takeException(), isNull);
       expect(find.text('所选范围已处于跳过状态'), findsOneWidget);
       expect(find.textContaining('已暂停「'), findsNothing,
           reason: 'U-2：零新增跳过不得弹「已暂停」撤销横幅');
       expect(p.byId('r')!.pausedUntil, isNull);
+      expect(p.byId('r')!.skipDates, <String>[Task.ymdKey(today)],
+          reason: '只保留今天原有的手动跳过，未把下月同日或今天以外日期写入跳过');
+      expect(p.byId('r')!.repeatsOn(shiftDay(today, 1)), isTrue,
+          reason: '前置校验：目标日期确实是今天，明天未被连带跳过');
 
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
@@ -709,20 +705,15 @@ void main() {
 
       await tester.tap(find.text('暂停直到…'));
       await tester.pumpAndSettle();
-      final dayCell = find.descendant(
-          of: find.byType(DatePickerDialog), matching: find.text('${today.day}'));
-      await tester.tap(dayCell.first);
-      await tester.pump();
-      await tester.tap(find
-          .descendant(
-              of: find.byType(DatePickerDialog), matching: find.byType(TextButton))
-          .last);
-      await tester.pumpAndSettle();
+      await pickDateInOpenDialog(tester, today);
 
       expect(tester.takeException(), isNull);
       expect(find.text('今天已完成，无需暂停'), findsOneWidget);
       expect(find.text('所选范围已处于跳过状态'), findsNothing);
       expect(p.byId('r')!.skipDates, isEmpty);
+      expect(p.byId('r')!.pausedUntil, isNull);
+      expect(p.byId('r')!.isDoneOn(today), isTrue,
+          reason: '前置校验：目标日期确实是今天（今天完成态保留、未发生未来暂停）');
 
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
@@ -752,16 +743,7 @@ void main() {
 
       await tester.tap(find.text('暂停直到…'));
       await tester.pumpAndSettle();
-      final dayCell = find.descendant(
-          of: find.byType(DatePickerDialog),
-          matching: find.text('${tomorrow.day}'));
-      await tester.tap(dayCell.first);
-      await tester.pump();
-      await tester.tap(find
-          .descendant(
-              of: find.byType(DatePickerDialog), matching: find.byType(TextButton))
-          .last);
-      await tester.pumpAndSettle();
+      await pickDateInOpenDialog(tester, tomorrow);
 
       expect(tester.takeException(), isNull);
       expect(find.text('所选范围内没有需要暂停的循环日'), findsOneWidget);

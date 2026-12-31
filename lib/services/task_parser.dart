@@ -392,15 +392,37 @@ class TaskParser {
         RegExp('(?<from>$_dateWord)\\s*[~～\\-—至到]\\s*(?<to>$_dateWord)');
     final rm = rangeRe.firstMatch(src);
     if (rm != null && free(rm.start, rm.end)) {
-      final a = _resolveDateWord(rm.namedGroup('from')!, base);
-      final b = _resolveDateWord(rm.namedGroup('to')!, base);
+      final fromRaw = rm.namedGroup('from')!;
+      final toRaw = rm.namedGroup('to')!;
+      final a = _resolveDateWord(fromRaw, base);
+      final b = _resolveDateWord(toRaw, base);
       if (a != null && b != null) {
-        final s = a.isBefore(b) ? a : b;
-        final e = a.isBefore(b) ? b : a;
-        startDatePart = s;
-        datePart = e;
-        mark(rm.start, rm.end, TokenKind.date,
-            '${_dateLabel(s, base)} → ${_dateLabel(e, base)}');
+        DateTime? s;
+        DateTime? e;
+        // P3-3（v3.3.7 补充复审 2026-12-31）：旧实现对任何 `a > b` 都直接交换两端，
+        // 导致「周日~周五」（跨周区间）被静默压成「本周五→本周日」与正序同结果。
+        // 新口径：
+        // - 两端均为星期类词且 `a.isAfter(b)`：用户写的是跨周区间，终点顺延 7 天
+        //   （`周日~周五` → 本周日 → 下周五）；若混合前缀使顺延 7 天后仍倒置
+        //   （如 `下周日~周一`），则放弃区间解析，绝不产出 start > due。
+        // - 具体日期等非双星期组合倒序（如 `3月5日-3月1日`）：不静默交换，放弃区间
+        //   解析并回落到下方第 4 步单日期路径。
+        if (a.isBefore(b) || a.isAtSameMomentAs(b)) {
+          s = a;
+          e = b;
+        } else if (_isWeekdayWord(fromRaw) && _isWeekdayWord(toRaw)) {
+          final shifted = addCalendarDays(b, 7);
+          if (!shifted.isBefore(a)) {
+            s = a;
+            e = shifted;
+          }
+        }
+        if (s != null && e != null) {
+          startDatePart = s;
+          datePart = e;
+          mark(rm.start, rm.end, TokenKind.date,
+              '${_dateLabel(s, base)} → ${_dateLabel(e, base)}');
+        }
       }
     }
 
@@ -456,6 +478,7 @@ class TaskParser {
       r'(\d{1,2})\s*[点时](半|\d{1,2}\s*分?)?'
       '|($meridiem)',
     );
+    var timeDayOffset = 0;
     for (final m in timeRe.allMatches(src)) {
       if (hour != null) break;
       if (!free(m.start, m.end)) continue;
@@ -463,6 +486,7 @@ class TaskParser {
       if (t == null) continue;
       hour = t.$1;
       minute = t.$2;
+      timeDayOffset = t.$3;
       mark(m.start, m.end, TokenKind.time,
           '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}');
     }
@@ -521,7 +545,11 @@ class TaskParser {
     // ── 6. 合并日期与时间 ──────────────────────────────────────
     DateTime? due;
     if (datePart != null || hour != null) {
-      final day = datePart ?? DateTime(base.year, base.month, base.day);
+      final day0 = datePart ?? DateTime(base.year, base.month, base.day);
+      // P3-1（v3.3.7 补充复审 2026-12-31）：「晚上12点」语义是当夜 24:00（次日 00:00），
+      // 在基准日期上加 1 天落在 00:00；无显式日期时即落在明天 00:00，且恒晚于 base，
+      // 不会触发下方「已过顺延明天」二次加天。
+      final day = timeDayOffset != 0 ? addCalendarDays(day0, timeDayOffset) : day0;
       final h = hour ?? _defaultHour;
       final mi = minute ?? 0;
       var candidate = DateTime(day.year, day.month, day.day, h, mi);
@@ -736,23 +764,34 @@ class TaskParser {
     return addCalendarDays(today, (target - base.weekday) % 7);
   }
 
+  /// 星期类词（周X / 星期X / 礼拜X 及 下/下下/本/这 前缀），不含「今天/明天」等相对日词。
+  static bool _isWeekdayWord(String raw) => RegExp(
+        r'^(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]$',
+      ).hasMatch(raw);
+
   /// N月N日 → 具体日期；若该日期今年已过，顺延到明年
   static DateTime? _monthDay(int month, int day, DateTime base) {
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;
     var y = base.year;
     var d = DateTime(y, month, day);
     // 溢出校验（如 2月30日会被 Dart 归一化到 3月，视为无效）
-    if (d.month != month) return null;
+    if (d.month != month || d.day != day) return null;
     final today = DateTime(base.year, base.month, base.day);
     if (d.isBefore(today)) {
       y += 1;
       d = DateTime(y, month, day);
     }
+    // P3-2（v3.3.7 补充复审 2026-12-31）：进位到明年后同样要重新校验月/日——旧实现
+    // 只在首次构造校验，导致闰年 2/29 之后输入「2月29日」时明年（非闰年）的
+    // 2029-02-29 被 Dart 归一化成 2029-03-01 静默错记；宁漏勿错返回 null（原文留标题），
+    // 与非闰年不解析的行为保持一致。普通月份此处恒为真，首次分支语义不变。
+    if (d.month != month || d.day != day) return null;
     return d;
   }
 
-  /// 把时间正则的一次命中转换为 (时, 分)
-  static (int, int)? _resolveTime(RegExpMatch m) {
+  /// 把时间正则的一次命中转换为 (时, 分, 相对日期天数偏移)。
+  /// 偏移仅对「晚上/傍晚/夜里 12 点」非零（=1，表示当夜午夜次日 00:00）。
+  static (int, int, int)? _resolveTime(RegExpMatch m) {
     final raw = m.group(0)!;
     final prefix = _meridiemOf(raw);
 
@@ -761,8 +800,9 @@ class TaskParser {
       var h = int.parse(m.group(1)!);
       final mi = int.parse(m.group(2)!);
       if (h > 23 || mi > 59) return null;
+      final shift = _meridiemDayOffset(h, prefix);
       h = _applyMeridiem(h, prefix);
-      return (h, mi);
+      return (h, mi, shift);
     }
     // 形式二：N点[半|N分]
     if (m.group(3) != null) {
@@ -778,27 +818,28 @@ class TaskParser {
         }
       }
       if (mi > 59) return null;
+      final shift = _meridiemDayOffset(h, prefix);
       h = _applyMeridiem(h, prefix);
-      return (h, mi);
+      return (h, mi, shift);
     }
     // 形式三：只有「下午」「晚上」这类词，落到该时段的代表时刻
     if (m.group(5) != null) {
       switch (m.group(5)) {
         case '凌晨':
-          return (6, 0);
+          return (6, 0, 0);
         case '早上':
         case '早晨':
         case '上午':
-          return (9, 0);
+          return (9, 0, 0);
         case '中午':
-          return (12, 0);
+          return (12, 0, 0);
         case '下午':
-          return (15, 0);
+          return (15, 0, 0);
         case '傍晚':
-          return (18, 0);
+          return (18, 0, 0);
         case '晚上':
         case '夜里':
-          return (20, 0);
+          return (20, 0, 0);
       }
     }
     return null;
@@ -811,21 +852,32 @@ class TaskParser {
     return null;
   }
 
-  /// 按「上午/下午」修正 12 小时制
+  /// 「晚上/傍晚/夜里 12 点」对应的跨日偏移（当夜 24:00 = 次日 00:00），其余为 0。
+  static int _meridiemDayOffset(int h, String? prefix) {
+    if (h != 12 || prefix == null) return 0;
+    return (prefix == '晚上' || prefix == '傍晚' || prefix == '夜里') ? 1 : 0;
+  }
+
+  /// 按「上午/下午」修正 12 小时制（返回当日 0–23 时刻；跨日部分见 [_meridiemDayOffset]）。
   static int _applyMeridiem(int h, String? prefix) {
     if (prefix == null) return h;
     switch (prefix) {
-      case '下午':
       case '晚上':
       case '傍晚':
       case '夜里':
+        // P3-1（v3.3.7 补充复审 2026-12-31）：旧实现 `晚上12点` 走 `h < 12 ? h+12 : h`
+        // 保持 12，导致晚上 12 点变成次日中午 12:00（偏差 12 小时）；现 12→0（午夜），
+        // 并配合 `_meridiemDayOffset` 落到次日 00:00。
+        return h == 12 ? 0 : (h < 12 ? h + 12 : h);
+      case '下午':
         return h < 12 ? h + 12 : h;
       case '中午':
         return h == 12 ? 12 : (h < 12 ? h + 12 : h);
       case '凌晨':
         return h == 12 ? 0 : h;
       default: // 上午 / 早上 / 早晨
-        return h == 12 ? 0 : h;
+        // P3-1：旧实现 `h == 12 ? 0 : h` 把「上午12点」错算成午夜 00:00；应为中午 12。
+        return h == 12 ? 12 : h;
     }
   }
 

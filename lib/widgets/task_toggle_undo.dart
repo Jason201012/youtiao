@@ -145,6 +145,7 @@ UndoAction taskUndoAction(
   List<Task> snapshots, {
   bool keepSnooze = false,
   bool keepRepeatSlots = false,
+  Map<String, Set<String>>? restoreExplicitUnskips,
 }) {
   return () async {
     var ok = true;
@@ -158,6 +159,16 @@ UndoAction taskUndoAction(
         } else {
           notSaved = true; // 落盘失败、内存撤销已生效
         }
+      }
+      // P3-1（v3.3.7 审计）：暂停类操作（取消暂停 / 重设暂停 / 恢复循环）除还原
+      // Task 快照外，若调用方在操作前用 `pauseExplicitUnskipsSnapshotFor` 留底了
+      // 窗口内显式撤销记录，则在 Task 恢复后一并写回内存与 prefs（先恢复 Task
+      // 才能按恢复后的窗口区间与 skipDates 正确剪枝）。
+      if (restoreExplicitUnskips != null &&
+          restoreExplicitUnskips.containsKey(s.id) &&
+          provider.byId(s.id) != null) {
+        await provider.restorePauseExplicitUnskipsSnapshot(
+            s.id, restoreExplicitUnskips[s.id]!);
       }
     }
     // P3-2（v3.0.7 审计）：失败提示改走安全模式分化版（见

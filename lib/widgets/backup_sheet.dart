@@ -10,6 +10,7 @@ import 'package:todolist/services/data_io.dart';
 import 'package:todolist/services/gbk_codec.dart'; // P3-6（v3.0.0 审计）：共享文本解码链
 import 'package:todolist/services/backup_validator.dart';
 import 'package:todolist/services/backup_summary.dart';
+import 'package:todolist/services/app_version.dart'; // U-1（v3.3.7 审计）：备份写入 appVersion
 import 'package:todolist/services/backup_crypto.dart';
 import 'package:todolist/services/daily_briefing.dart';
 import 'package:todolist/services/notification_service.dart';
@@ -363,6 +364,8 @@ class BackupSheet {
       await _withRestoreProgress(context, (stage) async {
         stage('正在整理数据…');
         // 与任务数据合并番茄钟专注记录与习惯打卡记录，便于统一备份与恢复。
+        // U-1（v3.3.7 审计）：手动导出前确保版本号缓存就绪，写入 `appVersion`。
+        await AppVersion.resolve();
         final map = provider.backupData(includeTrash: includeTrash);
         // P2-1（v3.1.5 审计）：把「这是安全模式导出」写进文件本体，恢复端据此
         // 二次拦截（[confirmPartialRestore]），而不是靠用户记住。
@@ -733,6 +736,13 @@ class BackupSheet {
         // 让「任务恢复了、附件丢了」如实告知。
         final blobNote = blobStats.summary();
         if (blobNote != null) failures.add(blobNote);
+        // P2-1（v3.3.7 审计）：疑似旧版暂停窗口外残留**只提示、不自动删**——与
+        // 写入失败分开走 `notes` 通道，避免把「已保留的用户跳过」误报成「恢复失败」。
+        final notes = <String>[];
+        if (blobStats.suspectedPauseResidualTasks > 0) {
+          notes.add('检测到 ${blobStats.suspectedPauseResidualTasks} 条任务的暂停窗口外仍有连续跳过日，'
+              '已原样保留未自动删除；如确认不是手动跳过，可在任务详情页点「恢复」或逐日撤销跳过清理');
+        }
         stage('正在恢复专注与习惯…');
         // 备份含专注记录时才覆盖；旧备份无此字段则保留现有专注数据不破坏。
         final focusList = data['focus_sessions'];
@@ -834,19 +844,20 @@ class BackupSheet {
           // 关闭，属「静默降级」；在这里显式告知，不再无声。
           const encryptHint =
               '\n自动备份加密与口令不随备份迁移，如需加密请到「设置 → 备份与恢复」重新开启。';
+          final notesText = notes.isEmpty ? '' : '\n${notes.join('\n')}';
           if (failures.isEmpty) {
-            showSheetSnackBar(context, 
-              const SnackBar(
-                content: Text('已从备份恢复$encryptHint'),
-                duration: Duration(seconds: 6),
+            showSheetSnackBar(context,
+              SnackBar(
+                content: Text('已从备份恢复$notesText$encryptHint'),
+                duration: const Duration(seconds: 6),
               ),
             );
           } else {
             // 任务已成功恢复，但部分子系统失败：提示具体步骤，便于用户重试用子集。
-            showSheetSnackBar(context, 
+            showSheetSnackBar(context,
               SnackBar(
                 content: Text(
-                    '任务已恢复，但以下步骤失败：${failures.join('、')}$encryptHint'),
+                    '任务已恢复，但以下步骤失败：${failures.join('、')}$notesText$encryptHint'),
                 duration: const Duration(seconds: 6),
               ),
             );
@@ -1263,6 +1274,13 @@ class BackupSheet {
         }
         final blobNote = blobStats.summary();
         if (blobNote != null) failures.add(blobNote);
+        // P2-1（v3.3.7 审计）：疑似旧版暂停窗口外残留**只提示、不自动删**——与
+        // 写入失败分开走 `notes` 通道，避免把「已保留的用户跳过」误报成「恢复失败」。
+        final notes = <String>[];
+        if (blobStats.suspectedPauseResidualTasks > 0) {
+          notes.add('检测到 ${blobStats.suspectedPauseResidualTasks} 条任务的暂停窗口外仍有连续跳过日，'
+              '已原样保留未自动删除；如确认不是手动跳过，可在任务详情页点「恢复」或逐日撤销跳过清理');
+        }
         stage('正在恢复专注与习惯…');
         final focusList = data['focus_sessions'];
         if (focusList is List) {
@@ -1339,11 +1357,12 @@ class BackupSheet {
           // 恢复后显式告知（不静默降级）。
           const encryptHint =
               '\n自动备份加密与口令不随备份迁移，如需加密请到「设置 → 备份与恢复」重新开启。';
-          showSheetSnackBar(context, 
+          final notesText = notes.isEmpty ? '' : '\n${notes.join('\n')}';
+          showSheetSnackBar(context,
             SnackBar(
               content: failures.isEmpty
-                  ? Text('已从 ${entry.label} 的自动备份还原$encryptHint')
-                  : Text('任务已还原，但：${failures.join('、')}$encryptHint'),
+                  ? Text('已从 ${entry.label} 的自动备份还原$notesText$encryptHint')
+                  : Text('任务已还原，但：${failures.join('、')}$notesText$encryptHint'),
               duration: const Duration(seconds: 6),
             ),
           );

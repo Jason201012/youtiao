@@ -286,18 +286,32 @@ void main() {
   });
 
   group('P1-5 日期区间', () {
-    test('周X~周X：起点落 startDate，终点落截止日', () {
-      // 基准 2026-08-09 是周日：裸写「周日」= 今天，裸写「周五」= 最近的周五 = 08-14
+    test('周X~周X（倒序跨周）：两端均为星期词且起点在后，终点顺延下周而不静默交换', () {
+      // 基准 2026-08-09 是周日：裸写「周五」= 最近的周五 = 08-14，裸写「周日」= 今天 08-09。
+      // P3-3（v3.3.7 补充复审 2026-12-31）口径修正：旧断言期望静默交换成
+      // 「周日 08-09 → 周五 08-14」（起点反而落在输入的第一个词『周五』之前，变成一段已开始的区间）。
+      // 按报告新口径「两端均为星期类词且 a > b 时终点 b 顺延 7 天」，应为 周五 08-14 → 下周日 08-16。
       final r = _p('周五~周日 出差');
-      expect(r.startDate, DateTime(2026, 8, 9));
-      expect(r.dueDate, DateTime(2026, 8, 14, 9, 0));
+      expect(r.startDate, DateTime(2026, 8, 14));
+      expect(r.dueDate, DateTime(2026, 8, 16, 9, 0));
       expect(r.title, '出差');
+
+      // 正序同周区间不受影响（换周三基准）：周五 08-14 → 周日 08-16。
+      final fwd = TaskParser.parse('周五~周日 出差', now: DateTime(2026, 8, 12, 10));
+      expect(fwd.startDate, DateTime(2026, 8, 14));
+      expect(fwd.dueDate, DateTime(2026, 8, 16, 9, 0));
     });
 
-    test('明天到后天：「到」作为区间连接词，且顺序颠倒时自动归位', () {
-      final r = _p('后天到明天 出差');
-      expect(r.startDate, DateTime(2026, 8, 10));
-      expect(r.dueDate, DateTime(2026, 8, 11, 9, 0));
+    test('明天到后天：「到」作为区间连接词（正序）；非星期词倒序放弃区间解析不再静默交换', () {
+      final fwd = _p('明天到后天 出差');
+      expect(fwd.startDate, DateTime(2026, 8, 10));
+      expect(fwd.dueDate, DateTime(2026, 8, 11, 9, 0));
+
+      // P3-3（v3.3.7 补充复审）口径修正：旧断言把「后天到明天」静默交换为明天→后天。
+      // 现非星期词倒序放弃区间解析，回落单日期路径取首词「后天」。
+      final rev = _p('后天到明天 出差');
+      expect(rev.startDate, isNull);
+      expect(rev.dueDate, DateTime(2026, 8, 11, 9, 0));
     });
 
     test('绝对日期区间：3月1日-3月5日（今年已过则顺延到明年）', () {

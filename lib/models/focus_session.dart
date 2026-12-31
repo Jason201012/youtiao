@@ -78,6 +78,14 @@ class FocusSession {
   /// 旧数据无此字段时反序列化为 0（向后兼容，零迁移）。
   final int interruptCount;
 
+  /// P3-4（v3.3.7 补充复审 2026-12-31）：本次会话累计暂停的墙钟秒数（四舍五入）。
+  ///
+  /// 暂停 → 恢复 → 自然跑满的会话 `startedAt` 是首次开始时刻、`endedAt` 是真实跑满
+  /// 时刻，两者之差 = 有效专注墙钟 + 暂停墙钟，因此 `endedAt - startedAt - pausedSec`
+  /// 与 `durationSec` 对齐（允许秒级取整误差）；无暂停会话恒为 0。
+  /// 旧数据 / 旧备份无此字段时反序列化为 0（零迁移），负数夹取为 0。
+  final int pausedSec;
+
   final DateTime startedAt;
   final DateTime endedAt;
 
@@ -90,6 +98,7 @@ class FocusSession {
     required this.completed,
     this.phase = FocusPhase.focus,
     this.interruptCount = 0,
+    this.pausedSec = 0,
     required this.startedAt,
     required this.endedAt,
   });
@@ -103,6 +112,7 @@ class FocusSession {
         'completed': completed,
         'phase': phase.name,
         'interruptCount': interruptCount,
+        'pausedSec': pausedSec,
         'startedAt': startedAt.toIso8601String(),
         'endedAt': endedAt.toIso8601String(),
       };
@@ -116,6 +126,8 @@ class FocusSession {
         completed: j['completed'] as bool? ?? false,
         phase: FocusPhase.values.byName(j['phase'] as String? ?? 'focus'),
         interruptCount: j['interruptCount'] as int? ?? 0,
+        pausedSec:
+            ((j['pausedSec'] as num?)?.toInt() ?? 0).clamp(0, 2147483647),
         startedAt: DateTime.parse(j['startedAt'] as String),
         endedAt: DateTime.parse(j['endedAt'] as String),
       );
