@@ -422,6 +422,15 @@ class TaskParser {
           datePart = e;
           mark(rm.start, rm.end, TokenKind.date,
               '${_dateLabel(s, base)} → ${_dateLabel(e, base)}');
+        } else {
+          // P3-2（v3.3.8 审计）：旧实现放弃区间解析后不标记整段，步骤 4 的单日期
+          // 规则只吃掉首词就 break，连接符与第二日期残留在标题（「3月5日-3月1日 出差」
+          // → 标题「-3月1日 出差」）。现整段标记为已识别、按首日回落单日并给出
+          // 「区间倒序未生效」提示（segment label 在快速录入里可见）。
+          startDatePart = null;
+          datePart = a;
+          mark(rm.start, rm.end, TokenKind.date,
+              '${_dateLabel(a, base)}（区间倒序未生效）');
         }
       }
     }
@@ -470,11 +479,16 @@ class TaskParser {
     }
 
     // ── 5. 时间 ────────────────────────────────────────────────
-    const meridiem = r'(?:上午|早上|早晨|凌晨|中午|下午|晚上|傍晚|夜里)';
+    // P3-3（v3.3.8 审计）：① 增补口语高频「今晚 / 今夜 / 明晚」——旧实现既不在
+    // 时段词也不在日期词里，「今晚12点」被解析成今天中午 12:00（偏 12 小时）、
+    // 「明晚12点」同样落在今天；② 时段词与数字之间允许空白（`\s*`）——旧实现
+    // 「晚上 12 点」退化为单时段词「晚上」= 20:00 且标题残留「12 点」。
+    const meridiem =
+        r'(?:上午|早上|早晨|凌晨|中午|下午|晚上|傍晚|夜里|今晚|今夜|明晚)';
     final timeRe = RegExp(
-      '$meridiem?'
+      '$meridiem?\\s*'
       r'(\d{1,2})[:：](\d{2})'
-      '|$meridiem?'
+      '|$meridiem?\\s*'
       r'(\d{1,2})\s*[点时](半|\d{1,2}\s*分?)?'
       '|($meridiem)',
     );
@@ -839,23 +853,49 @@ class TaskParser {
           return (18, 0, 0);
         case '晚上':
         case '夜里':
+        case '今晚':
+        case '今夜':
           return (20, 0, 0);
+        case '明晚':
+          // 明晚（无数字）= 明天 20:00
+          return (20, 0, 1);
       }
     }
     return null;
   }
 
   static String? _meridiemOf(String raw) {
-    for (final w in const ['上午', '早上', '早晨', '凌晨', '中午', '下午', '晚上', '傍晚', '夜里']) {
+    for (final w in const [
+      '上午',
+      '早上',
+      '早晨',
+      '凌晨',
+      '中午',
+      '下午',
+      '晚上',
+      '傍晚',
+      '夜里',
+      '今晚',
+      '今夜',
+      '明晚',
+    ]) {
       if (raw.startsWith(w)) return w;
     }
     return null;
   }
 
-  /// 「晚上/傍晚/夜里 12 点」对应的跨日偏移（当夜 24:00 = 次日 00:00），其余为 0。
+  /// 「晚上/傍晚/夜里/今晚 12 点」对应的跨日偏移（当夜 24:00 = 次日 00:00）；
+  /// 「明晚」整体指明天傍晚，12 点 → 后天 00:00（偏移 2）、其余时刻 → 明天（偏移 1）。
   static int _meridiemDayOffset(int h, String? prefix) {
+    if (prefix == '明晚') return h == 12 ? 2 : 1;
     if (h != 12 || prefix == null) return 0;
-    return (prefix == '晚上' || prefix == '傍晚' || prefix == '夜里') ? 1 : 0;
+    return (prefix == '晚上' ||
+            prefix == '傍晚' ||
+            prefix == '夜里' ||
+            prefix == '今晚' ||
+            prefix == '今夜')
+        ? 1
+        : 0;
   }
 
   /// 按「上午/下午」修正 12 小时制（返回当日 0–23 时刻；跨日部分见 [_meridiemDayOffset]）。
@@ -865,6 +905,9 @@ class TaskParser {
       case '晚上':
       case '傍晚':
       case '夜里':
+      case '今晚':
+      case '今夜':
+      case '明晚':
         // P3-1（v3.3.7 补充复审 2026-12-31）：旧实现 `晚上12点` 走 `h < 12 ? h+12 : h`
         // 保持 12，导致晚上 12 点变成次日中午 12:00（偏差 12 小时）；现 12→0（午夜），
         // 并配合 `_meridiemDayOffset` 落到次日 00:00。

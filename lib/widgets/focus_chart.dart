@@ -227,7 +227,10 @@ class FocusDayTimeline extends StatelessWidget {
               ),
               if (h > 30)
                 Text(
-                  s.taskTitle ?? '独立专注',
+                  // U-2（v3.3.8 审计）：暂停过的会话色块按开始→结束墙钟绘制（含暂停段），
+                  // 补「·暂停 N 分」标注，避免与「实际专注时长」对不上账。
+                  '${s.taskTitle ?? '独立专注'}'
+                  '${s.pausedSec > 0 ? ' · 暂停 ${(s.pausedSec / 60).round()} 分' : ''}',
                   style: const TextStyle(fontSize: 11, color: Colors.white),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -253,6 +256,10 @@ class FocusDayTimeline extends StatelessWidget {
             Text('时间：${_hm(s.startedAt)} – ${_hm(s.endedAt)}'),
             const SizedBox(height: 6),
             Text('时长：${formatFocusDuration(s.durationSec)}'),
+            if (s.pausedSec > 0) ...[
+              const SizedBox(height: 6),
+              Text('暂停：${formatFocusDuration(s.pausedSec)}（时间条跨度含暂停段）'),
+            ],
             if (!s.completed)
               Padding(
                 padding: const EdgeInsets.only(top: 6),

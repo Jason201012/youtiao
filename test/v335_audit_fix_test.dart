@@ -873,7 +873,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final today = dayOf(DateTime.now());
+      final nowDate = dayOf(DateTime.now());
+      // P2-1（v3.3.8 审计）：固定取当月 10 号（两位数日号）作为被测日——每月 1–9
+      // 日日号文本自然宽仅 ~6.9dp、+N 预算反更宽，写死两位数的宽度/档位断言必挂。
+      final today = DateTime(nowDate.year, nowDate.month, 10);
       // U-3（v3.3.6 审计）：元组第三项为「兜底准入下限」（非设计建议门槛 11.5dp）——
       // 320 1.0× 的 9.0 仅对应实现放行下限（实测 ~9.4dp，已知低于设计建议 11.5dp，
       // 留痕断言见 v333 六组矩阵用例与 calendar_screen.dart 的 U-3 注释）。
@@ -945,7 +948,10 @@ void main() {
       addTearDown(tester.view.reset);
       tester.view.physicalSize = const Size(320, 900);
 
-      final today = dayOf(DateTime.now());
+      final nowDate = dayOf(DateTime.now());
+      // P2-1（v3.3.8 审计）：固定取当月 10 号（两位数日号）作为被测日——每月 1–9
+      // 日日号文本自然宽仅 ~6.9dp、+N 预算反更宽，写死两位数的宽度/档位断言必挂。
+      final today = DateTime(nowDate.year, nowDate.month, 10);
       final p = (await tester.runAsync(() => buildWith([
             for (var i = 0; i < 12; i++)
               mk('t$i', title: '任务$i', due: DateTime(today.year, today.month, today.day, 9)),

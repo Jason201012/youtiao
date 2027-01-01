@@ -622,32 +622,28 @@ class _CalendarScreenState extends State<CalendarScreen> {
             var plusDisplay = '';
             var plusEffectiveStyle = plusStyle;
             if (hidden > 0) {
-              if (plusNatural <= plusMaxWidth) {
-                plusDisplay = plusText;
-              } else if (hidden >= 10 &&
-                  _singleLineTextWidth(lctx, '9+', plusStyle) <=
-                      plusMaxWidth) {
-                plusDisplay = '9+';
-              } else if (hidden >= 10) {
-                final compactNatural = _singleLineTextSize(
-                    lctx, '9+', compactPlusStyle);
-                final fitScale = compactNatural.width > 0
-                    ? math.min(1.0, plusMaxWidth / compactNatural.width)
-                    : 1.0;
-                final scaledHeight = compactNatural.height * fitScale;
-                // U-3（v3.3.6 审计）：9.0 是**兜底档准入下限**而非设计建议可读高度
-                // （设计建议 11.5dp，见上方长注释）；320dp 1.0× 实测 ~9.4dp 已知
-                // 低于 11.5，后续腾出 ~2dp 预算后须收回 11.5。
-                const double compactFallbackAdmitHeight = 9.0;
-                if (scaledHeight >= compactFallbackAdmitHeight) {
-                  plusDisplay = '9+';
-                  plusEffectiveStyle = compactPlusStyle;
-                } else {
-                  plusDisplay = '+';
-                }
-              } else {
-                plusDisplay = '+';
-              }
+              // P2-1（v3.3.8 审计）：档位判定改走顶层纯函数 [monthPlusDecision]
+              // （单一真源，可做 1–31 日矩阵守护）。
+              final needCompact = hidden >= 10 && plusNatural > plusMaxWidth;
+              final compactNatural = needCompact
+                  ? _singleLineTextSize(lctx, '9+', compactPlusStyle)
+                  : const Size(0, 0);
+              final decision = monthPlusDecision(
+                hidden: hidden,
+                budget: plusMaxWidth,
+                fullNatural: plusNatural,
+                nineNatural: _singleLineTextWidth(lctx, '9+', plusStyle),
+                compactNineNatural: compactNatural.width,
+                compactNineHeight: compactNatural.height,
+                fullFontSize: plusStyle.fontSize ?? 9,
+                compactFontSize: compactPlusStyle.fontSize ?? 8,
+                compactFallbackAdmitHeight: 9.0,
+              );
+              plusDisplay = decision.display;
+              plusEffectiveStyle =
+                  decision.fontSize == (compactPlusStyle.fontSize ?? 8)
+                      ? compactPlusStyle
+                      : plusStyle;
             }
             return FittedBox(
               fit: BoxFit.scaleDown,
@@ -1867,6 +1863,44 @@ Size _singleLineTextSize(
   final s = tp.size;
   tp.dispose();
   return s;
+}
+
+/// P2-1（v3.3.8 审计）：月格「+N」档位判定纯函数（单一真源）。
+///
+/// 输入全部来自真实字体度量（格内宽、日期自然宽、+N / 9+ / 8px 9+ 的自然宽与高），
+/// 因此与「今天的日号是个位数还是两位数」无关——旧实现把判定内联在 Widget 里，
+/// 测试只能把「今天」当日号写死为两位数，每月 1–9 日日期更窄、预算更宽，9 项
+/// 真实字体用例反向失败。抽成纯函数后可用 1–31 日 × 多组配置做矩阵守护。
+///
+/// 返回 `(display, fontSize)`：
+/// - `hidden <= 0` → `('', fullFontSize)`；
+/// - 完整 `+N` 放得下 → `('+N', fullFontSize)`；
+/// - 放不下且 `hidden >= 10`：9px `9+` 放得下 → `('9+', fullFontSize)`；
+///   否则 8px 紧凑 `9+` 经 FittedBox 等比微缩后估算高度 ≥ [compactFallbackAdmitHeight]
+///   → `('9+', compactFontSize)`；再否则回落 `('+', fullFontSize)`。
+({String display, double fontSize}) monthPlusDecision({
+  required int hidden,
+  required double budget,
+  required double fullNatural,
+  required double nineNatural,
+  required double compactNineNatural,
+  required double compactNineHeight,
+  double fullFontSize = 9,
+  double compactFontSize = 8,
+  double compactFallbackAdmitHeight = 9.0,
+}) {
+  if (hidden <= 0) return (display: '', fontSize: fullFontSize);
+  if (fullNatural <= budget) return (display: '+$hidden', fontSize: fullFontSize);
+  if (hidden >= 10) {
+    if (nineNatural <= budget) return (display: '9+', fontSize: fullFontSize);
+    final fitScale = compactNineNatural > 0
+        ? math.min(1.0, budget / compactNineNatural)
+        : 1.0;
+    if (compactNineHeight * fitScale >= compactFallbackAdmitHeight) {
+      return (display: '9+', fontSize: compactFontSize);
+    }
+  }
+  return (display: '+', fontSize: fullFontSize);
 }
 
 /// 月格实际生效的字号系数（P3-4，v3.2.8 审计）。

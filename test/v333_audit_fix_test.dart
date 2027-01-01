@@ -1005,7 +1005,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final today = dayOf(DateTime.now());
+      final nowDate = dayOf(DateTime.now());
+      // P2-1（v3.3.8 审计）：固定取当月 10 号（两位数日号）作为被测日——每月 1–9
+      // 日日号文本自然宽仅 ~6.9dp、+N 预算反更宽，写死两位数的宽度/档位断言必挂。
+      final today = DateTime(nowDate.year, nowDate.month, 10);
 
       // U-3（v3.3.6 审计）：把「准入门槛」与「设计建议门槛」分开命名，避免旧版直接把
       // 10.5 改成 9.0 而不留痕：

@@ -878,6 +878,10 @@ class RestoreBlobsStats {
   /// 空洞尾巴」的任务条数。这些形态与合法手动跳过同形，自本轮起**只提示、不自动删**；
   /// 由 `TaskProvider.restoreFromJson` 写入，backup_sheet 在结果提示（非失败项）中告知用户。
   int suspectedPauseResidualTasks = 0;
+
+  /// U-1（v3.3.8 审计）：第一条疑似残留任务的 id，供恢复结果 SnackBar 的「查看」
+  /// 动作直达任务详情页（提示此前只能停留 6 秒、无持久入口）。无则 null。
+  String? suspectedPauseResidualTaskId;
   int get total => oversize + skipped;
   bool get hasSkipped => total > 0 || truncated;
 

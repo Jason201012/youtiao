@@ -8,9 +8,15 @@ Future<void> exportFocusToSystemCalendar(FocusSession s) async {
   final title = s.taskTitle == null
       ? '专注 ${_fmt(s.durationSec)}'
       : '专注 · ${s.taskTitle}';
+  // U-2（v3.3.8 审计）：暂停过的会话事件块按开始→结束墙钟跨度（含暂停），
+  // 标题/时长按实际专注，旧描述无暂停信息导致无法对账；现补充暂停与实际专注说明。
+  var description = s.completed ? '已完成一个番茄钟' : '专注记录';
+  if (s.pausedSec > 0) {
+    description += '；含暂停 ${_fmt(s.pausedSec)}，实际专注 ${_fmt(s.durationSec)}';
+  }
   final event = Event(
     title: title,
-    description: s.completed ? '已完成一个番茄钟' : '专注记录',
+    description: description,
     startDate: s.startedAt,
     endDate: s.endedAt,
     allDay: false,

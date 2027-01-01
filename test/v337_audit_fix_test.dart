@@ -917,9 +917,15 @@ void main() {
       p.activeRunning = false;
     }, timeout: const Timeout(Duration(seconds: 30)));
 
-    test('暂停→恢复→手动停止 stopTimer：按累计专注秒补录未完成会话，跨度恒等于时长', () async {
+    test('暂停→恢复→手动停止 stopTimer：按累计专注秒补录未完成会话，跨度含暂停墙钟（pausedSec）', () async {
       final p = FocusProvider();
       await p.startTimer(totalSec: 100, modeIndex: 0, customSec: 100);
+      // U-2（v3.3.8 审计）口径变更：旧断言写死「跨度恒等于时长」，导致手动停止会话
+      // 跨度不含暂停，而暂停过的完成会话跨度含暂停（两种口径并存无法对账）。现
+      // stopTimer 对齐完成路径：startedAt 取首次开始、pausedSec 记录暂停墙钟。
+      // 物理时间轴：首次开始 55 秒前 = 首段 30s + 暂停 5s + 尾段 20s。
+      p.activeStartedAtEpochMs =
+          DateTime.now().millisecondsSinceEpoch - 55000;
 
       p.activeSegmentStartEpochMs =
           DateTime.now().millisecondsSinceEpoch - 30000; // 30 秒前进入当前段
@@ -937,7 +943,10 @@ void main() {
       final s = p.sessions.single;
       expect(s.completed, isFalse);
       expect(s.durationSec, 50, reason: '首段 30s + 尾段 20s = 50s（不含暂停的 5 秒）');
-      expect(s.endedAt.difference(s.startedAt).inSeconds, 50);
+      expect(s.pausedSec, 5, reason: 'U-2：stopTimer 同样记录暂停墙钟');
+      expect(s.endedAt.difference(s.startedAt).inSeconds - s.pausedSec,
+          closeTo(50, 2),
+          reason: 'U-2：跨度 − 暂停 ≈ 实际专注时长（与完成路径同口径）');
       expect(p.hasActive, isFalse);
     });
 

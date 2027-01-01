@@ -598,6 +598,19 @@ class FocusProvider extends ChangeNotifier {
     var ok = true;
     if (elapsed > 0) {
       final now = DateTime.now();
+      final nowMs = now.millisecondsSinceEpoch;
+      // U-2（v3.3.8 审计）：手动停止旧口径 `startedAt = now − elapsed`、`pausedSec = 0`，
+      // 与「暂停过的完成会话跨度含暂停墙钟」两套口径并存。现对齐完成路径：
+      // 起点取首次开始时刻（无记录时回退为按 elapsed + 暂停墙钟倒推），
+      // 并把累计暂停墙钟写入 `pausedSec`，使 `endedAt − startedAt − pausedSec ≈ durationSec`。
+      final pausedMsTotal = activePausedMs +
+          (activePauseStartEpochMs != null && nowMs > activePauseStartEpochMs!
+              ? nowMs - activePauseStartEpochMs!
+              : 0);
+      final pausedSecRounded =
+          pausedMsTotal <= 0 ? 0 : (pausedMsTotal / 1000).round();
+      final firstStartMs = activeStartedAtEpochMs ??
+          (nowMs - elapsed * 1000 - pausedMsTotal);
       // P2-4（v3.1.0 审计）：休息段手动停止同样不把会话记到任务上（与
       // [_recordAndAdvance] 的落库口径一致）。
       final bool isFocusPhase = activePhase == FocusPhase.focus;
@@ -610,7 +623,8 @@ class FocusProvider extends ChangeNotifier {
         completed: false,
         phase: activePhase,
         interruptCount: activeInterruptCount, // P0-4
-        startedAt: now.subtract(Duration(seconds: elapsed)),
+        pausedSec: pausedSecRounded,
+        startedAt: DateTime.fromMillisecondsSinceEpoch(firstStartMs),
         endedAt: now,
       );
       ok = await addSession(s);
@@ -1164,13 +1178,18 @@ class FocusProvider extends ChangeNotifier {
     '结束时间',
     '计划时长(分)',
     '实际时长(分)',
+    // U-2（v3.3.8 审计）：暂停过的完成会话 `startedAt → endedAt` 跨度含暂停秒，
+    // 旧导出没有暂停列，与「手动停止会话跨度=时长」两种口径并存、无法对账。
+    // 现补「暂停(分)」列（与「实际时长(分)」同为一位小数数值），
+    // 使「结束−开始 ≈ 实际时长 + 暂停」可核对。
+    '暂停(分)',
     '是否完成',
     '关联任务',
   ];
 
   /// 专注表一行取值（与 [focusExportHeaders] 逐列对齐）。
   ///
-  /// 数值列回传真值（计划时长 int / 实际时长 double，Excel 写原生数值单元格），
+  /// 数值列回传真值（计划时长 int / 实际时长、暂停时长 double，Excel 写原生数值单元格），
   /// CSV 侧对 double 统一 `toStringAsFixed(1)`（与旧格式逐字节一致）。
   List<Object> focusExportCells(FocusSession s) => [
         _fmtDate(s.startedAt),
@@ -1178,6 +1197,7 @@ class FocusProvider extends ChangeNotifier {
         _fmt(s.endedAt),
         (s.plannedSec / 60).round(),
         s.durationSec / 60,
+        s.pausedSec / 60,
         s.completed ? '是' : '否',
         s.taskTitle ?? '',
       ];
@@ -1186,16 +1206,13 @@ class FocusProvider extends ChangeNotifier {
   String exportCsv() {
     final buf = StringBuffer();
     buf.writeln(focusExportHeaders.join(','));
+    String cell(Object v) =>
+        v is double ? v.toStringAsFixed(1) : v.toString();
     for (final s in _sessions) {
       final cells = focusExportCells(s);
-      String cell(Object v) =>
-          v is double ? v.toStringAsFixed(1) : v.toString();
-      // P3-11（v2.9.5 审计）顺带修复：表头本就含「日期」列（v2.9.3 补列时
-      // 只加了表头），但数据行从基线起就漏写该字段 → 整行左移一列（开始时间
-      // 落在「日期」列下）。现在从真源 cells 逐列对齐取值，7 列一一对应。
-      buf.writeln('"${cells[0]}","${_fmt(s.startedAt)}","${_fmt(s.endedAt)}",'
-          '"${cell(cells[3])}","${cell(cells[4])}","${cells[5]}",'
-          '"${_esc(s.taskTitle ?? '')}"');
+      // U-2（v3.3.8 审计）：改为按单一真源 cells 逐列生成，加列（如「暂停(分)」）
+      // 不再需要同步手写一份字段列表，彻底杜绝表头/数据行错位。
+      buf.writeln(cells.map((v) => '"${_esc(cell(v))}"').join(','));
     }
     return buf.toString();
   }
@@ -1229,8 +1246,13 @@ class FocusProvider extends ChangeNotifier {
         final task = s.taskTitle == null ? '' : ' ｜ ${s.taskTitle}';
         final start = _fmt(s.startedAt).substring(11);
         final end = _fmt(s.endedAt).substring(11);
+        // U-2（v3.3.8 审计）：暂停过的会话在时长后标注暂停墙钟，避免
+        // 「10:00 → 10:35 / 25 分钟」看似对不上账。
+        final pause = s.pausedSec > 0
+            ? '（暂停 ${formatFocusDuration(s.pausedSec)}）'
+            : '';
         buf.writeln(
-            '- $flag $start → $end ${formatFocusDuration(s.durationSec)}$task');
+            '- $flag $start → $end ${formatFocusDuration(s.durationSec)}$pause$task');
       }
       buf.writeln('');
     }

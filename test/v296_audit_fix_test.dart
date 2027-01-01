@@ -454,7 +454,11 @@ void main() {
       expect(cells[4], 25.0);
       expect(cells[4], isA<double>(),
           reason: 'CSV 侧统一 toStringAsFixed(1)，Excel 写原生数值');
-      expect(cells[5], '是');
+      // U-2（v3.3.8 审计）：新增「暂停(分)」列（index 5），「是否完成」顺延到 index 6。
+      expect(FocusProvider.focusExportHeaders[5], '暂停(分)');
+      expect(cells[5], 0.0);
+      expect(cells[5], isA<double>());
+      expect(cells[6], '是');
     });
 
     test('CSV 数据行 7 列与表头对齐（钉死基线缺「日期」列的左移错位）', () {

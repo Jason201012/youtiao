@@ -150,7 +150,7 @@ class BackupSummary {
     return BackupSummary(
       generatedAt: _tryParse(data['generatedAt']),
       schemaVersion: data['schemaVersion'] is int ? data['schemaVersion'] as int : null,
-      appVersion: data['appVersion'] is String ? data['appVersion'] as String : null,
+      appVersion: _sanitizeAppVersion(data['appVersion']),
       encrypted: encrypted,
       taskCount: tasks.length,
       trashCount: trash.length,
@@ -173,6 +173,21 @@ class BackupSummary {
   }
 
   static List _listOf(dynamic v) => v is List ? v : const [];
+
+  /// U-4（v3.3.8 审计）：备份里的 `appVersion` 是不可信输入（且可能来自旧版 /
+  /// 第三方构造的备份）：空串此前会渲染「应用版本：」空行，超长串会撑爆摘要
+  /// 对话框。现去空白后校验白名单形态 `^\d+(\.\d+){0,3}[A-Za-z0-9.+\-]*$`
+  /// 并截断到 32 字符；不合法（含空串）一律返回 null，摘要不输出该行。
+  static String? _sanitizeAppVersion(dynamic v) {
+    if (v is! String) return null;
+    final s = v.trim();
+    if (s.isEmpty) return null;
+    final cutoff = s.length > 32 ? s.substring(0, 32) : s;
+    if (!RegExp(r'^\d+(\.\d+){0,3}[A-Za-z0-9.+\-]*$').hasMatch(cutoff)) {
+      return null;
+    }
+    return cutoff;
+  }
 
   /// P3-1（v3.1.2 审计）：偏好值等价比较。两值分别来自「JSON 域」（备份）
   /// 与「SharedPreferences 域」（当前），List 的运行时类型不同但内容可能
@@ -266,7 +281,9 @@ class BackupSummary {
     final lines = <String>[];
     final gen = fmt(generatedAt);
     if (gen != null) lines.add('生成于 $gen${ageDays > 0 ? '（$ageDays 天前）' : ''}');
-    if (appVersion != null) lines.add('应用版本：$appVersion');
+    if (appVersion != null && appVersion!.isNotEmpty) {
+      lines.add('应用版本：$appVersion');
+    }
     // U-11⑤（v3.1.2 审计）：schemaVersion 此前计算后从不展示——摘要补一行，
     // 让用户能核对备份的数据格式版本。
     if (schemaVersion != null) lines.add('数据格式版本：v$schemaVersion');

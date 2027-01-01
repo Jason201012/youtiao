@@ -1485,6 +1485,7 @@ class TaskProvider extends ChangeNotifier {
   Future<bool> renameTag(String oldName, String newName) async {
     if (oldName == newName || newName.trim().isEmpty) return true;
     final trimmed = newName.trim();
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     var changed = false;
     for (final t in _tasks) {
       if (t.tags.contains(oldName)) {
@@ -1500,7 +1501,8 @@ class TaskProvider extends ChangeNotifier {
     var ok = true;
     if (changed) {
       notifyListeners();
-      ok = await _persist();
+      // P3-1（v3.3.8 审计）：辅助状态后置落盘 + 失败回滚。
+      ok = await _persistWithPauseAux(auxSnapshot);
     }
     final okArchive = await _persistTagArchive();
     if (!okArchive) {
@@ -1607,6 +1609,7 @@ class TaskProvider extends ChangeNotifier {
   ///
   /// P3-5（v3.1.0 审计）：归档集合消费落盘结果、失败回滚（同 [renameTag]）。
   Future<bool> deleteTag(String name) async {
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     var changed = false;
     for (final t in _tasks) {
       if (t.tags.contains(name)) {
@@ -1619,7 +1622,8 @@ class TaskProvider extends ChangeNotifier {
     var ok = true;
     if (changed) {
       notifyListeners();
-      ok = await _persist();
+      // P3-1（v3.3.8 审计）：辅助状态后置落盘 + 失败回滚。
+      ok = await _persistWithPauseAux(auxSnapshot);
     }
     final okArchive = await _persistTagArchive();
     if (!okArchive) {
@@ -2708,6 +2712,7 @@ class TaskProvider extends ChangeNotifier {
     // 2) 空白子任务 / 3) 失效附件引用：按任务改列表。
     //    注意 _applyTaskUpdate 只作用于活动列表（回收站任务查不到会返回 false），
     //    因此回收站里的任务直接以 copyWith 写回 _trash 后统一 _persist。
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     for (final issue in report.issues) {
       final isSub = issue.type == DataHealthIssueType.emptySubtask;
       final isAtt = issue.type == DataHealthIssueType.missingAttachment;
@@ -2764,7 +2769,8 @@ class TaskProvider extends ChangeNotifier {
     //    P2-1（v3.0.0 审计）：已上移到 purge 独立分支——可逆路径**不再**包含
     //    不可逆删除，两条路径彻底互斥。
     notifyListeners();
-    final ok = await _persist(); // P3-6（v3.0.8 审计）：await 并透传结果
+    // P3-1（v3.3.8 审计）：辅助状态后置落盘 + 失败回滚（同 updateTask 口径）。
+    final ok = await _persistWithPauseAux(auxSnapshot); // P3-6（v3.0.8 审计）：await 并透传结果
     _syncTrashExpireNotice();
     return (permanentDeleted: 0, reversibleFixed: fixed, saved: ok);
   }
@@ -4945,10 +4951,13 @@ class TaskProvider extends ChangeNotifier {
 
   /// P2-1（v3.3.7 审计）：统计备份任务中「未过期显式窗口外带紧邻连续跳过段或空洞尾巴」
   /// 的任务条数，仅供恢复结果提示使用——**绝不**据此自动删键。
-  static int _countSuspectedWindowResidualTasks(Iterable<Task> tasks) {
+  /// U-1（v3.3.8 审计）：同时回传第一条命中任务 id，供提示里的「查看」动作直达详情页。
+  static ({int count, String? firstId}) _scanSuspectedWindowResidualTasks(
+      Iterable<Task> tasks) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     var count = 0;
+    String? firstId;
     for (final t in tasks) {
       final we = _windowEndForExplicitPause(t, today);
       if (we == null) continue;
@@ -4956,9 +4965,12 @@ class TaskProvider extends ChangeNotifier {
           _trailingWindowResidualKeys(t, we, t.skipDates).isNotEmpty;
       final hasHoleTail =
           _holeTailWindowResidualKeys(t, we, t.skipDates).isNotEmpty;
-      if (hasTrailing || hasHoleTail) count++;
+      if (hasTrailing || hasHoleTail) {
+        count++;
+        firstId ??= t.id;
+      }
     }
-    return count;
+    return (count: count, firstId: firstId);
   }
 
   Map<String, Set<String>> _prunePauseExplicitUnskipsMap() {
@@ -5092,6 +5104,40 @@ class TaskProvider extends ChangeNotifier {
     _pauseExplicitUnskipsDirty = false;
     final sp = await SharedPreferences.getInstance();
     await _savePauseExplicitUnskips(sp);
+  }
+
+  /// P3-1（v3.3.8 审计）：窗口内显式撤销集合的改前快照（含 dirty 标志），供
+  /// 任务落盘失败时回滚——旧实现 `_applyTaskUpdate` 在 `_persist()` 之前就剪枝并
+  /// `unawaited(_flush…)`，DB 失败时任务仍是旧态（重复 + 暂停窗口）而撤销记录已
+  /// 被永久删除，冷启动后规则往返把用户撤销过的日期重新铺回跳过。
+  ({Map<String, Set<String>> map, bool dirty}) _snapshotPauseExplicitUnskipsAux() {
+    final copy = <String, Set<String>>{
+      for (final e in _pauseExplicitUnskips.entries) e.key: Set<String>.from(e.value),
+    };
+    return (map: copy, dirty: _pauseExplicitUnskipsDirty);
+  }
+
+  /// P3-1（v3.3.8 审计）：把窗口内显式撤销集合恢复为改前快照并复位 dirty。
+  void _restorePauseExplicitUnskipsAux(
+      ({Map<String, Set<String>> map, bool dirty}) snap) {
+    _pauseExplicitUnskips = <String, Set<String>>{
+      for (final e in snap.map.entries) e.key: Set<String>.from(e.value),
+    };
+    _pauseExplicitUnskipsDirty = snap.dirty;
+  }
+
+  /// P3-1（v3.3.8 审计）：任务库落盘 + 辅助状态后置落盘。
+  /// 先 `_persist()`；成功后再 `await _flushExplicitUnskipsIfDirty()` 把剪枝结果写进
+  /// prefs；失败则回滚内存快照——保证「辅助状态不先于任务库落盘」且撤销空洞不丢失。
+  Future<bool> _persistWithPauseAux(
+      ({Map<String, Set<String>> map, bool dirty}) auxSnapshot) async {
+    final ok = await _persist();
+    if (ok) {
+      await _flushExplicitUnskipsIfDirty();
+    } else {
+      _restorePauseExplicitUnskipsAux(auxSnapshot);
+    }
+    return ok;
   }
 
   /// 见 [_clearSkipFor]：完成态撤销时清掉某日的完成记录（并复位今天的完成态）。
@@ -6276,6 +6322,9 @@ class TaskProvider extends ChangeNotifier {
       added++;
     }
 
+    // P3-1（v3.3.8 审计）：覆盖分支走 _applyTaskUpdate 可能剪枝显式撤销记录，
+    // 先留辅助状态快照，统一落盘时后置写 prefs / 失败回滚。
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     for (var i = 0; i < incoming.length; i++) {
       final task = incoming[i];
       final uid = i < uids.length ? uids[i] : null;
@@ -6356,7 +6405,8 @@ class TaskProvider extends ChangeNotifier {
     // 覆盖更新走的是 `_applyTaskUpdate`（不落库），此处统一补一次持久化 + 通知。
     if (toAdd.isNotEmpty || overwritten > 0) {
       notifyListeners();
-      final ok = await _persist(); // M3 / P3-6（v3.0.8 审计）：消费落盘结果
+      final ok =
+          await _persistWithPauseAux(auxSnapshot); // M3 / P3-6（v3.0.8 审计）：消费落盘结果
       return (added: added, skipped: skipped, overwritten: overwritten, saved: ok);
     }
     return (added: added, skipped: skipped, overwritten: overwritten, saved: true);
@@ -6520,11 +6570,13 @@ class TaskProvider extends ChangeNotifier {
   /// 编辑是任务详情页保存的唯一出口，属最高频写入口之一。按任务侧既定口径
   /// 不做内存回滚（UI 显示即内存态，全量写自愈），由调用方弹写入失败提示。
   Future<bool> updateTask(Task updated) async {
+    // P3-1（v3.3.8 审计）：改前留辅助状态快照；先落任务库，成功后再落剪枝后的
+    // 显式撤销记录，失败回滚快照（旧实现 `await _flush…` 因 dirty 已被同步清掉而恒空转）。
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     final ok = _applyTaskUpdate(updated);
     if (!ok) return false;
     notifyListeners();
-    await _flushExplicitUnskipsIfDirty();
-    return _persist();
+    return _persistWithPauseAux(auxSnapshot);
   }
 
   /// P2-4：把一次任务更新应用到内存列表（重算拼音 / 重排提醒），但**不** notify、
@@ -6718,7 +6770,10 @@ class TaskProvider extends ChangeNotifier {
     if (unskipMapChanged) {
       _pauseExplicitUnskips = prunedUnskips;
       _pauseExplicitUnskipsDirty = true;
-      unawaited(_flushExplicitUnskipsIfDirty());
+      // P3-1（v3.3.8 审计）：旧实现在此 `unawaited(_flushExplicitUnskipsIfDirty())`，
+      // 辅助状态先于任务库落盘（DB 失败时撤销空洞永久丢失）。现只改内存并置 dirty，
+      // 由调用方在 `_persist()` 成功后 `await _flushExplicitUnskipsIfDirty()`
+      // （统一走 `_persistWithPauseAux`），失败时回滚到改前快照。
     }
     // 截止时间或重复设置发生变化时，先取消旧调度再统一重排，避免状态不一致。
     // P1-1：判定必须覆盖「一切会影响提醒触发时刻/是否触发」的字段——
@@ -6848,6 +6903,7 @@ class TaskProvider extends ChangeNotifier {
     // 这里外套一份「改前快照」，供 [undoBatchEdit] 一键还原。
     // 撤销按 id 定位（见 [undoBatchEdit]），无需记录索引——中间有插删时索引会错位。
     final snapshot = targets.map((t) => t.copyWith()).toList();
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     final batchId = _nextBatchId++;
     var changed = 0;
     for (final t in targets) {
@@ -6869,7 +6925,8 @@ class TaskProvider extends ChangeNotifier {
       notifyListeners();
       // P2-2（v3.0.7 审计）：透传落盘结果——旧实现 fire-and-forget，
       // DB 异常时「已更新 N 条任务」横幅照弹、重启回退且零反馈。
-      saved = await _persist();
+      // P3-1（v3.3.8 审计）：先落任务库，成功后再落辅助状态，失败回滚快照。
+      saved = await _persistWithPauseAux(auxSnapshot);
     }
     return (batchId, changed, saved);
   }
@@ -6942,6 +6999,7 @@ class TaskProvider extends ChangeNotifier {
         : batchId;
     final batch = log.remove(id);
     if (batch == null || batch.isEmpty) return (applied: false, saved: false);
+    final auxSnapshot = _snapshotPauseExplicitUnskipsAux();
     var changed = false;
     for (final orig in batch) {
       if (byId(orig.id) == null) continue; // 任务已不在列表（被删除），不允许复活
@@ -6953,7 +7011,8 @@ class TaskProvider extends ChangeNotifier {
     notifyListeners();
     // P2-2（v3.0.7 审计）：透传落盘结果——applied=true + saved=false 时内存
     // 撤销已生效（全量写自愈），调用方弹「写入失败」而非「撤销已失效」。
-    final saved = await _persist();
+    // P3-1（v3.3.8 审计）：辅助状态改为任务落盘成功后再写、失败回滚。
+    final saved = await _persistWithPauseAux(auxSnapshot);
     return (applied: true, saved: saved);
   }
 
@@ -7495,7 +7554,7 @@ class TaskProvider extends ChangeNotifier {
     // 窗口时自动删除窗口外键」的待收口记录——复审 PROBE-1/2/3 实证连 v3.3.7 自己产出的
     // 健康备份（含手动连跳 / 空洞尾巴形态）都会被该指纹误判并静默删键。现改为「只提示
     // 不自动删」：统计疑似条数写进返回统计交 UI 告知用户，窗口外跳过一律按用户数据保留。
-    final suspectedResidualTasks = _countSuspectedWindowResidualTasks(parsed);
+    final suspectedScan = _scanSuspectedWindowResidualTasks(parsed);
     // U-4（v3.3.6 审计）：整库覆盖恢复使会话前窗口内显式撤销来源失效，按与
     // `_skippedCompletionUndo.clear()` 同口径清空，避免旧库撤销空洞污染新恢复任务。
     _pauseExplicitUnskips = <String, Set<String>>{};
@@ -7527,7 +7586,9 @@ class TaskProvider extends ChangeNotifier {
     blobStats.templatesRestored = tplRestored;
     blobStats.templatesTotal = tplTotal;
     // P2-1（v3.3.7 审计）：透出疑似旧版暂停窗口外残留条数（仅提示，不自动删）。
-    blobStats.suspectedPauseResidualTasks = suspectedResidualTasks;
+    blobStats.suspectedPauseResidualTasks = suspectedScan.count;
+    // U-1（v3.3.8 审计）：透出首条命中任务 id，供恢复结果提示「查看」直达详情。
+    blobStats.suspectedPauseResidualTaskId = suspectedScan.firstId;
     // F-11：覆盖恢复后回收本机旧附件。
     // 备份只带回「备份内存在的」附件字节，本机原有、备份中并不存在的任务附件目录
     // 会就此变成孤儿并持续占用私有空间（换机 / 用旧备份覆盖时尤其明显）。

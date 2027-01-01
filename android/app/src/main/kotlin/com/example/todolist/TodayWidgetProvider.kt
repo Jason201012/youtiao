@@ -91,15 +91,21 @@ class TodayWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.quick_add, quickAddPendingIntent(context))
 
             val tasks = readTodayTasks(context)
-            if (tasks.isEmpty()) {
+            if (tasks.items.isEmpty()) {
                 views.setViewVisibility(R.id.empty, View.VISIBLE)
                 views.setViewVisibility(R.id.list, View.GONE)
                 return views
             }
             views.setViewVisibility(R.id.empty, View.GONE)
             views.setViewVisibility(R.id.list, View.VISIBLE)
+            // U-3（v3.3.8 审计）：超出 8 条名额时在头部标注「+N 更多」，提示还有未展示任务。
+            val more = tasks.totalCount - tasks.items.size
+            views.setTextViewText(
+                R.id.date,
+                if (more > 0) "${todayDisplay()}  +$more 更多" else todayDisplay(),
+            )
 
-            for (t in tasks) {
+            for (t in tasks.items) {
                 val item = RemoteViews(context.packageName, R.layout.widget_today_item)
                 item.setTextViewText(R.id.item_title, t.title)
                 item.setTextViewText(R.id.item_meta, t.meta)
@@ -154,10 +160,16 @@ class TodayWidgetProvider : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-        /** 读库筛出今日相关任务：未完成 且 [循环命中今天 ∨ 今天到期 ∨ 已逾期 ∨ 无截止一次性未完成]，置顶优先、order 升序，取前 8。 */
-        private fun readTodayTasks(context: Context): List<WidgetTask> {
+        /** 读库筛出今日相关任务：未完成 且 [循环命中今天 ∨ 今天到期 ∨ 已逾期 ∨ 无截止一次性未完成]。
+         *
+         *  U-3（v3.3.8 审计）：旧排序「置顶 → order 升序 → 取 8 条」让 order 最小的长期
+         *  无截止任务永远压过今天真正到期 / 循环命中的任务。现按分段排序：
+         *  置顶 → 今日到期/循环命中 → 无截止 → 逾期，段内仍按 order 升序；被截断的条数
+         *  随 [TodayTasks.totalCount] 返回供头部显示「+N 更多」。Dart 侧纯函数镜像见
+         *  `lib/services/widget_today_order.dart`（同口径并有行为级单测守护）。 */
+        private fun readTodayTasks(context: Context): TodayTasks {
             val dbFile = runCatching { context.getDatabasePath(kDbName) }.getOrNull()
-            if (dbFile == null || !dbFile.exists()) return emptyList()
+            if (dbFile == null || !dbFile.exists()) return TodayTasks(emptyList(), 0)
             val today = todayStr()
             val list = mutableListOf<WidgetTask>()
             val path = dbFile.absolutePath
@@ -172,15 +184,26 @@ class TodayWidgetProvider : AppWidgetProvider() {
                             list.add(
                                 WidgetTask(
                                     id, titleOf(obj), metaOf(obj, today),
-                                    pinnedOf(obj), orderOf(obj),
+                                    pinnedOf(obj), orderOf(obj), bucketOf(obj, today),
                                 ),
                             )
                         }
                     }
                 }
             }
-            list.sortWith(compareByDescending<WidgetTask> { it.pinned }.thenBy { it.order })
-            return list.take(MAX_ITEMS)
+            list.sortWith(
+                compareByDescending<WidgetTask> { it.pinned }
+                    .thenBy { it.bucket }
+                    .thenBy { it.order }
+            )
+            return TodayTasks(list.take(MAX_ITEMS), list.size)
+        }
+
+        /** 排序分段（0=循环命中今天 / 一次性今天到期，1=无截止，2=已逾期）；置顶由排序器单判。 */
+        private fun bucketOf(obj: JSONObject, today: String): Int {
+            if (parseRepeat(obj) != RepeatMode.NONE) return 0
+            val due = datePart(obj.opt("dueDate")) ?: return 1
+            return if (due == today) 0 else 2
         }
 
         // ===== 任务 JSON 字段解析（与 Dart Task 完全一致）=====
@@ -462,6 +485,13 @@ class TodayWidgetProvider : AppWidgetProvider() {
             val meta: String,
             val pinned: Boolean,
             val order: Double,
+            val bucket: Int,
+        )
+
+        /** U-3（v3.3.8 审计）：截断后的展示列表 + 截断前总条数（供「+N 更多」）。 */
+        private data class TodayTasks(
+            val items: List<WidgetTask>,
+            val totalCount: Int,
         )
 
         private enum class RepeatMode { NONE, DAILY, WEEKLY, INTERVAL, WEEKDAY, MONTHLY }

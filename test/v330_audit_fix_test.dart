@@ -178,7 +178,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final today = dayOf(DateTime.now());
+      final nowDate = dayOf(DateTime.now());
+      // P2-1（v3.3.8 审计）：固定取当月 10 号（两位数日号）作为被测日——每月 1–9
+      // 日日号文本自然宽仅 ~6.9dp、+N 预算反更宽，写死两位数的宽度/档位断言必挂。
+      final today = DateTime(nowDate.year, nowDate.month, 10);
       final lastDay = DateTime(today.year, today.month + 1, 0).day;
       final plain = today.day < lastDay
           ? DateTime(today.year, today.month, today.day + 1)
@@ -226,7 +229,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final today = dayOf(DateTime.now());
+      final nowDate = dayOf(DateTime.now());
+      // P2-1（v3.3.8 审计）：固定取当月 10 号（两位数日号）作为被测日——每月 1–9
+      // 日日号文本自然宽仅 ~6.9dp、+N 预算反更宽，写死两位数的宽度/档位断言必挂。
+      final today = DateTime(nowDate.year, nowDate.month, 10);
       final p = (await tester.runAsync(() => buildWith([
             mk('a', title: '甲', due: at(today, 9)),
             mk('b', title: '乙', due: at(today, 10)),

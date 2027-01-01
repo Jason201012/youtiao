@@ -23,6 +23,32 @@ import 'package:todolist/state/task_provider.dart';
 import 'package:todolist/state/theme_provider.dart';
 import 'package:todolist/state/app_lock_provider.dart';
 import 'package:todolist/state/onboarding_provider.dart';
+import 'package:todolist/screens/task_detail_screen.dart';
+
+/// U-1（v3.3.8 审计）：恢复结果中「暂停窗口外仍有连续跳过日」的中性提示（只提示、
+/// 不自动删）。旧文案写「点『恢复』」却未说明要**连点两次**（第一次只取消暂停窗口，
+/// 窗口外跳过会保留为派生暂停「已跳过至…」，再点一次才清空），且对健康的手动连跳
+/// 备份也以「检测到疑似残留」的口吻惊吓用户。现措辞中性、写清两步操作与替代入口。
+String suspectedResidualNote(int count) =>
+    '有 $count 条任务在暂停窗口外仍有连续跳过日（可能是手动连跳，也可能是旧版遗留），'
+    '已原样保留未自动删除。如需清理：在任务详情页第一次点「恢复」只取消暂停窗口'
+    '（窗口外跳过会保留为「已跳过至…」），再点一次「恢复」即可清空；也可在日历逐日撤销跳过。';
+
+/// U-1（v3.3.8 审计）：提示附带「查看」动作，直达首条疑似任务的详情页
+/// （旧提示只在 6 秒 SnackBar 里，无持久入口）。
+SnackBarAction? _suspectedResidualViewAction(
+    BuildContext context, String? taskId) {
+  if (taskId == null) return null;
+  final nav = Navigator.of(context, rootNavigator: true);
+  return SnackBarAction(
+    label: '查看',
+    onPressed: () {
+      nav.push(MaterialPageRoute(
+        builder: (_) => TaskDetailScreen(taskId: taskId),
+      ));
+    },
+  );
+}
 
 /// P2-2（v3.1.4 审计）：恢复前预演——备份里习惯 / 打卡 / 专注段为**空列表**
 /// 是危险信号。旧版本在习惯或专注库加载失败时照样生成当日快照（段为空），
@@ -738,10 +764,12 @@ class BackupSheet {
         if (blobNote != null) failures.add(blobNote);
         // P2-1（v3.3.7 审计）：疑似旧版暂停窗口外残留**只提示、不自动删**——与
         // 写入失败分开走 `notes` 通道，避免把「已保留的用户跳过」误报成「恢复失败」。
+        // U-1（v3.3.8 审计）：文案与两步操作对齐、中性化，并保留「查看」入口。
         final notes = <String>[];
+        String? suspectedTaskId;
         if (blobStats.suspectedPauseResidualTasks > 0) {
-          notes.add('检测到 ${blobStats.suspectedPauseResidualTasks} 条任务的暂停窗口外仍有连续跳过日，'
-              '已原样保留未自动删除；如确认不是手动跳过，可在任务详情页点「恢复」或逐日撤销跳过清理');
+          notes.add(suspectedResidualNote(blobStats.suspectedPauseResidualTasks));
+          suspectedTaskId = blobStats.suspectedPauseResidualTaskId;
         }
         stage('正在恢复专注与习惯…');
         // 备份含专注记录时才覆盖；旧备份无此字段则保留现有专注数据不破坏。
@@ -850,6 +878,7 @@ class BackupSheet {
               SnackBar(
                 content: Text('已从备份恢复$notesText$encryptHint'),
                 duration: const Duration(seconds: 6),
+                action: _suspectedResidualViewAction(context, suspectedTaskId),
               ),
             );
           } else {
@@ -859,6 +888,7 @@ class BackupSheet {
                 content: Text(
                     '任务已恢复，但以下步骤失败：${failures.join('、')}$notesText$encryptHint'),
                 duration: const Duration(seconds: 6),
+                action: _suspectedResidualViewAction(context, suspectedTaskId),
               ),
             );
           }
@@ -1276,10 +1306,12 @@ class BackupSheet {
         if (blobNote != null) failures.add(blobNote);
         // P2-1（v3.3.7 审计）：疑似旧版暂停窗口外残留**只提示、不自动删**——与
         // 写入失败分开走 `notes` 通道，避免把「已保留的用户跳过」误报成「恢复失败」。
+        // U-1（v3.3.8 审计）：文案与两步操作对齐、中性化，并保留「查看」入口。
         final notes = <String>[];
+        String? suspectedTaskId;
         if (blobStats.suspectedPauseResidualTasks > 0) {
-          notes.add('检测到 ${blobStats.suspectedPauseResidualTasks} 条任务的暂停窗口外仍有连续跳过日，'
-              '已原样保留未自动删除；如确认不是手动跳过，可在任务详情页点「恢复」或逐日撤销跳过清理');
+          notes.add(suspectedResidualNote(blobStats.suspectedPauseResidualTasks));
+          suspectedTaskId = blobStats.suspectedPauseResidualTaskId;
         }
         stage('正在恢复专注与习惯…');
         final focusList = data['focus_sessions'];
@@ -1364,6 +1396,7 @@ class BackupSheet {
                   ? Text('已从 ${entry.label} 的自动备份还原$notesText$encryptHint')
                   : Text('任务已还原，但：${failures.join('、')}$notesText$encryptHint'),
               duration: const Duration(seconds: 6),
+              action: _suspectedResidualViewAction(context, suspectedTaskId),
             ),
           );
         }
